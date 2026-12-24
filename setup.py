@@ -14,6 +14,7 @@ Citation (please cite if you use this code):
 """
 
 from pathlib import Path
+import torch
 from setuptools import setup, find_packages
 from torch.utils.cpp_extension import BuildExtension, CUDAExtension
 
@@ -40,14 +41,25 @@ nvcc_flags = [
     "-fPIC"
 ]
 
-cc_flag = [
-    "-gencode", "arch=compute_120a,code=sm_120a", 
-    "-gencode", "arch=compute_100,code=sm_100",
-    "-gencode", "arch=compute_90,code=sm_90",
-    "-gencode", "arch=compute_89,code=sm_89",
-    "-gencode", "arch=compute_80,code=sm_80"
-]
+if torch.version.hip is not None:
+    # These options are specific to nvcc/ptxas and are rejected by hipcc.
+    nvcc_flags = [flag for flag in nvcc_flags if not flag.startswith("--ptxas-options=")]
+    if "--threads" in nvcc_flags:
+        _threads_index = nvcc_flags.index("--threads")
+        del nvcc_flags[_threads_index:_threads_index + 2]
 
+# HIP uses PyTorch/ROCm architecture selection; NVIDIA -gencode targets
+# are only valid for the CUDA build.
+if torch.version.hip is not None:
+    cc_flag = []
+else:
+    cc_flag = [
+        "-gencode", "arch=compute_120a,code=sm_120a",
+        "-gencode", "arch=compute_100,code=sm_100",
+        "-gencode", "arch=compute_90,code=sm_90",
+        "-gencode", "arch=compute_89,code=sm_89",
+        "-gencode", "arch=compute_80,code=sm_80"
+    ]
 ext_modules = [
     CUDAExtension(
         name="turbo_diffusion_ops",
@@ -60,7 +72,7 @@ ext_modules = [
         ],
         extra_compile_args={
             "cxx": ["-O3", "-std=c++17"],
-            "nvcc": nvcc_flags + ["-DEXECMODE=0"] + cc_flag + ["--threads", "4"],
+            "nvcc": nvcc_flags + ["-DEXECMODE=0"] + cc_flag + (["--threads", "4"] if torch.version.hip is None else []),
         },
         include_dirs=[
             cutlass_dir / "include",
