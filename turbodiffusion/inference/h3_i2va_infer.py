@@ -37,7 +37,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap.add_argument("--dit-model-path", type=Path, help="full BF16 DMD transformer checkpoint directory")
     ap.add_argument("--w8a8-path", type=Path, help="exported H3 TurboDiffusion INT8 safetensors")
     ap.add_argument("--adaln-path", type=Path, help="matching i2va / 5-point AdaLN bake")
-    ap.add_argument("--vae-precision", choices=("w8a8", "bf16"),
+    ap.add_argument("--vae-precision", choices=("w8a8", "channel", "bf16"),
                     help="video decoder block precision (default: native W8A8)")
     ap.add_argument("--trust-model-code", action="store_true",
                     help="allow the public VAE Python modules in the downloaded FL2VA model")
@@ -95,8 +95,8 @@ def effective_config(args: argparse.Namespace) -> dict:
     if dit.get("int8_path") or vae.get("int8_path") or cfg.get("beacon_params") or vae.get("beacon_params"):
         raise ValueError("H3 uses native TurboDiffusion W8A8; legacy quantization configs are unsupported")
     vae["video_decoder_precision"] = args.vae_precision or vae.get("video_decoder_precision", "w8a8")
-    if vae["video_decoder_precision"] not in ("w8a8", "bf16"):
-        raise ValueError("vae.video_decoder_precision must be w8a8 or bf16")
+    if vae["video_decoder_precision"] not in ("w8a8", "channel", "bf16"):
+        raise ValueError("vae.video_decoder_precision must be w8a8, channel, or bf16")
     for key, subdir in (("video_vae_path", "video_vae"), ("audio_vae_path", "audio_vae")):
         vae[key] = absolute(vae.get(key) or Path(cfg["model_root"]) / subdir)
     vae["trust_model_code"] = bool(args.trust_model_code)

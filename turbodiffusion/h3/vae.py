@@ -86,8 +86,8 @@ class H3VAEProcessor:
     def __init__(self, cfg):
         self.cfg = cfg["vae"]
         self.video_precision = self.cfg.get("video_decoder_precision", "w8a8")
-        if self.video_precision not in ("w8a8", "bf16"):
-            raise ValueError("vae.video_decoder_precision must be w8a8 or bf16")
+        if self.video_precision not in ("w8a8", "channel", "bf16"):
+            raise ValueError("vae.video_decoder_precision must be w8a8, channel, or bf16")
         self.video_path = Path(self.cfg["video_vae_path"])
         self.audio_path = Path(self.cfg["audio_vae_path"])
         self.trust = bool(self.cfg.get("trust_model_code", False))
@@ -185,6 +185,11 @@ class H3VAEProcessor:
             count = apply_video_vae_w8a8(video.model)
             if self.rank == 0:
                 print(f"[vae] native TurboDiffusion W8A8: {count} decoder projections", flush=True)
+        elif self.video_precision == "channel":
+            from turbodiffusion.h3.channel_vae import apply_video_vae_channel_w8a8
+            count = apply_video_vae_channel_w8a8(video.model)
+            if self.rank == 0:
+                print(f"[vae] channel LightOp W8A8: {count} decoder projections", flush=True)
         elif self.rank == 0:
             print("[vae] BF16 video decoder", flush=True)
         self._configure_tiles(video.model, video_latents.shape[-2] * 16,
