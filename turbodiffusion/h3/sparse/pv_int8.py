@@ -64,9 +64,65 @@ def pack_values(v):
     return values, scales, bad
 
 
-def prepare_int8(q, k, v, mask, *, value_packer=pack_values):
+@triton.jit
+def _channel_max_partials(
+    V, Partials, length: tl.constexpr, tiles: tl.constexpr,
+    stride_token: tl.constexpr, stride_head: tl.constexpr,
+    row_tile: tl.constexpr, col_tile: tl.constexpr,
+):
+    head, tile, col_block = tl.program_id(0), tl.program_id(1), tl.program_id(2)
+    rows = tile * row_tile + tl.arange(0, row_tile)
+    cols = col_block * col_tile + tl.arange(0, col_tile)
+    values = tl.load(
+        V + head * stride_head + rows[:, None] * stride_token + cols[None, :],
+        rows[:, None] < length, other=0,
+    )
+    safe = (values.to(tl.uint16, bitcast=True) & 0x7FFF) <= 0x4700
+    maximum = tl.max(tl.where(safe, tl.abs(values.to(tl.float32)), 0), 0)
+    tl.store(Partials + (head * tiles + tile) * 128 + cols, maximum)
+
+
+@triton.jit
+def _channel_max_reduce(Partials, Maximum, Scales, tiles: tl.constexpr, tile_cap: tl.constexpr):
+    head, column_tile = tl.program_id(0), tl.program_id(1)
+    rows = tl.arange(0, tile_cap)
+    cols = column_tile * 8 + tl.arange(0, 8)
+    partial = tl.load(
+        Partials + (head * tiles + rows[:, None]) * 128 + cols[None, :],
+        rows[:, None] < tiles, other=0,
+    )
+    maximum = tl.max(partial, 0)
+    tl.store(Maximum + head * 128 + cols, maximum)
+    tl.store(Scales + head * 128 + cols, maximum * (1.0 / 127.0))
+
+
+def pack_values_shared(v, *, paired=False):
+    """Pack V with one shared per-channel scale, matching t6w800's ABI."""
+    _, length, heads, width = v.shape
+    blocks = triton.cdiv(length, 64)
+    row_tile, col_tile = 256, 32
+    tiles = triton.cdiv(length, row_tile)
+    partial = torch.empty((heads, tiles, width), device=v.device, dtype=torch.float32)
+    maximum = torch.empty((heads, width), device=v.device, dtype=torch.float32)
+    scales = torch.empty_like(maximum)
+    codes = torch.empty((heads, blocks * 64, width), device=v.device, dtype=torch.uint8)
+    bad = torch.empty((heads, blocks), device=v.device, dtype=torch.int32)
+    _channel_max_partials[(heads, tiles, width // col_tile)](
+        v, partial, length, tiles, *v.stride()[1:3], row_tile, col_tile, num_warps=8,
+    )
+    _channel_max_reduce[(heads, width // 8)](
+        partial, maximum, scales, tiles, triton.next_power_of_2(tiles), num_warps=4,
+    )
+    _pack_values[(heads, blocks)](
+        v, codes, None, bad, length, blocks, *v.stride()[1:3], maximum, paired, num_warps=8,
+    )
+    return codes, scales, bad
+
+def prepare_int8(q, k, v, mask, *, value_packer=None):
     """Prepare the H3 Q/K layout and the selected INT8 V layout."""
     _, heads, length, dim = q.shape
+    if value_packer is None:
+        value_packer = pack_values_shared
     nq, nk = triton.cdiv(length, 128), triton.cdiv(length, 64)
     if mask.shape != (1, heads, nq, nk) or mask.device != q.device:
         raise ValueError("The H3 mask must share the Q/K/V device and use 128×64 tiles")
@@ -138,10 +194,18 @@ def supports(q, k, v, scale):
             torch.cuda.get_device_properties(q.device).gcnArchName.startswith("gfx936"))
 
 
+def prepare_paired(q, k, v, mask):
+    """Prepare the value permutation expected by the t6w800 INT8 PV kernel."""
+    return prepare_int8(
+        q, k, v, mask,
+        value_packer=lambda values: pack_values_shared(values, paired=True),
+    )
+
+
 def forward(q, k, v, mask, *, library=None, repair_library=None):
     if not supports(q, k, v, 128 ** -0.5):
         raise ValueError("BW1000 INT8 PV expects gfx936 BF16 [1,H,N,128] tensors")
-    inputs, packed, repair = prepare_int8(q, k, v, mask)
+    inputs, packed, repair = prepare_paired(q, k, v, mask)
     output = run_int8(*inputs, packed, repair, library=library,
                       repair_library=repair_library or _default_repair_library())
     return output.transpose(1, 2).contiguous()
