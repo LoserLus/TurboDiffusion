@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import subprocess
 import wave
+from contextlib import ExitStack
 
 import numpy as np
 import torch
@@ -86,6 +87,8 @@ class H3VAEProcessor:
     def __init__(self, cfg):
         self.cfg = cfg["vae"]
         self.video_precision = self.cfg.get("video_decoder_precision", "w8a8")
+        self.video_channel_ops = tuple(self.cfg.get("video_channel_ops", ("rms", "silu")))
+        self._video_ops_stack = ExitStack()
         if self.video_precision not in ("w8a8", "channel", "bf16"):
             raise ValueError("vae.video_decoder_precision must be w8a8, channel, or bf16")
         self.video_path = Path(self.cfg["video_vae_path"])
@@ -186,10 +189,17 @@ class H3VAEProcessor:
             if self.rank == 0:
                 print(f"[vae] native TurboDiffusion W8A8: {count} decoder projections", flush=True)
         elif self.video_precision == "channel":
-            from turbodiffusion.h3.channel_vae import apply_video_vae_channel_w8a8
+            from turbodiffusion.h3.channel_vae import (
+                apply_video_vae_channel_w8a8,
+                install_small_ops,
+            )
             count = apply_video_vae_channel_w8a8(video.model)
+            small_ops = install_small_ops(video.model, self._video_ops_stack, self.video_channel_ops)
             if self.rank == 0:
-                print(f"[vae] channel LightOp W8A8: {count} decoder projections", flush=True)
+                print(
+                    f"[vae] channel LightOp W8A8: {count} decoder projections "
+                    f"ops={small_ops}", flush=True,
+                )
         elif self.rank == 0:
             print("[vae] BF16 video decoder", flush=True)
         self._configure_tiles(video.model, video_latents.shape[-2] * 16,
@@ -231,6 +241,10 @@ class H3VAEProcessor:
         torch.cuda.empty_cache()
         audio = self.decode_audio(*self.prepare_audio_decoder(audio_latents)) if self.rank == 0 else None
         return frames, audio
+
+    def close(self):
+        """Release decoder-side patched LightOp operators."""
+        self._video_ops_stack.close()
 
     def export(self, frames, audio, output_dir, *, user_hw=None, fps=24):
         output_dir = Path(output_dir)
