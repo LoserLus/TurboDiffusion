@@ -79,7 +79,8 @@ class H3AttentionTest(unittest.TestCase):
                 self.assertTrue(args[0].is_contiguous())
                 self.assertIs(kw["mask_id"], mask)
                 self.assertEqual(kw["scale"], 0.125)
-                self.assertEqual(kw["pvthreshd"], 1e6)
+                expected_pvthreshd = 50 if torch.version.hip else 1e6
+                self.assertEqual(kw["pvthreshd"], expected_pvthreshd)
                 self.assertFalse(kw["attention_sink"])
                 self.assertTrue(mask[..., 0, :].all())
                 self.assertTrue(mask[..., :, 0].all())
