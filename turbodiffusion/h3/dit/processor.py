@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import gc
+from contextlib import ExitStack
 import os
 import time
 from pathlib import Path
@@ -45,6 +46,8 @@ class H3DiTProcessor:
         self.use_quant_comm = bool(dit_cfg.get("use_quant_comm", False))
         # Launch Q/K/V all-to-alls without waiting between them.
         self.use_async_comm = bool(dit_cfg.get("use_async_comm", True))
+        self.use_packed_comm = bool(dit_cfg.get("use_packed_comm", False))
+        self._packed_comm_stack = ExitStack()
         self.attn_backend = dit_cfg.get("attn_backend", "sparge_attn")
         self.sparge_attn_topk = float(dit_cfg.get("sparge_attn_topk", 0.5))
         # "auto" → text+audio prefix as dense sinks (H3 pack is [text|audio|video|pad])
@@ -76,6 +79,9 @@ class H3DiTProcessor:
             use_async_comm=self.use_async_comm,
             num_heads=arch.num_attention_heads,
         )
+        if self.use_packed_comm:
+            from turbodiffusion.h3.ulysses_comm import install_ulysses_comm
+            install_ulysses_comm(self._packed_comm_stack)
         self.device = torch.device(f"cuda:{state.local_rank}" if torch.cuda.is_available() else "cpu")
         gpu = collect_gpu_info(state.local_rank)
 
@@ -90,7 +96,7 @@ class H3DiTProcessor:
             print(
                 f"[dit] attn={self.attn_backend}{extra} ulysses={self.ulysses_degree} "
                 f"offload={self.use_offload} interlace={self.offload_interlace} "
-                f"bake_adaln={self.bake_adaln}"
+                f"packed_comm={self.use_packed_comm} bake_adaln={self.bake_adaln}"
             )
             if self.dbcache_cfg.enabled:
                 print(
