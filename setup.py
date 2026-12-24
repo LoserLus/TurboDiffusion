@@ -83,6 +83,11 @@ ext_modules = [
     )
 ]
 
+# HIP uses the Triton BW1000 implementation selected in ops/core.py; do not
+# require the CUDA/CUTLASS extension or an initialized CUTLASS submodule.
+if torch.version.hip is not None:
+    ext_modules = []
+
 setup(
     packages=find_packages(
         exclude=("build", "csrc", "include", "tests", "dist", "docs", "benchmarks")
