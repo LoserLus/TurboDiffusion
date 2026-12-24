@@ -55,7 +55,7 @@ def attention_fn(
         else:
             from turbodiffusion.h3.pooling import get_block_map
 
-            sm90 = torch.cuda.get_device_capability(q.device) == (9, 0)
+            sm90 = not torch.version.hip and torch.cuda.get_device_capability(q.device) == (9, 0)
             block_q, block_k = (64, 128) if sm90 else (128, 64)
             key_blocks = (k.shape[-2] + block_k - 1) // block_k
             # Rounding 1/K back to an integer count must not produce zero keys.
@@ -70,7 +70,8 @@ def attention_fn(
             # Disable additional PV-based skipping so the explicit mask governs sparsity.
             out = block_sparse_sage2_attn_cuda(
                 q, k, v, mask_id=mask, scale=scale, smooth_k=True,
-                pvthreshd=1e6, attention_sink=False, tensor_layout="HND",
+                pvthreshd=50 if torch.version.hip else 1e6, attention_sink=False,
+                tensor_layout="HND",
             )
     elif backend == "sdpa":
         out = F.scaled_dot_product_attention(q, k, v, scale=scale, is_causal=False)

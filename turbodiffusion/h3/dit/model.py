@@ -159,6 +159,14 @@ class MiniMaxH3Attention(nn.Module):
         self.sparge_attn_pre_sink_length = int(pre_sink_length)
         self.sparge_attn_post_sink_length = int(post_sink_length)
 
+    def _normalize_qk(self, q, k, cos, sin, use_rope):
+        q = self.q_norm(q)
+        k = self.k_norm(k)
+        if use_rope and cos is not None and sin is not None:
+            q = _apply_rope(q, cos, sin)
+            k = _apply_rope(k, cos, sin)
+        return q, k
+
     def forward(
         self,
         x: torch.Tensor,
@@ -176,11 +184,7 @@ class MiniMaxH3Attention(nn.Module):
         q = q.view(t, self.num_heads, self.head_dim)
         k = k.view(t, self.num_heads, self.head_dim)
         v = v.view(t, self.num_heads, self.head_dim)
-        q = self.q_norm(q)
-        k = self.k_norm(k)
-        if use_rope and cos is not None and sin is not None:
-            q = _apply_rope(q, cos, sin)
-            k = _apply_rope(k, cos, sin)
+        q, k = self._normalize_qk(q, k, cos, sin, use_rope)
 
         # Ulysses: [T_local, H, D] -> [T, H_local, D] -> attn -> reverse
         if self.sequence_parallel and get_parallel_state().use_async_comm:

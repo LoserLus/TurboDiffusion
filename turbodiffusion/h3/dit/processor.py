@@ -183,7 +183,7 @@ class H3DiTProcessor:
                 )
         else:
             if state.rank == 0:
-                print("[dit] WARNING: use_offload=false; full DiT BF16 will OOM on 32GB 5090")
+                print("[dit] full DiT weights resident on each rank")
             self.model.to(self.device)
 
         # SpargeAttn defaults (pre_sink refined per-sample when set to "auto")
