@@ -41,6 +41,9 @@ class ResidentH3Pipeline:
         self.text_cfg = cfg["text_encoder"]
         self.dit_cfg = cfg["dit"]
         self.vae_cfg = cfg["vae"]
+        self.export_mode = os.environ.get("RESIDENT_EXPORT_MODE", self.vae_cfg.get("export_mode", "legacy"))
+        if self.export_mode not in {"legacy", "direct", "stream"}:
+            raise ValueError(f"Unknown resident export mode: {self.export_mode}")
 
         ratio = parse_aspect(self.sample_cfg.get("encode_aspect_ratio") or self.sample_cfg["aspect_ratio"])
         self.height, self.width = model_canvas(
@@ -178,15 +181,45 @@ class ResidentH3Pipeline:
         ))
         if self.rank == 0:
             torch.save({"video_latents": video_latents.cpu(), "audio_latents": audio_latents.cpu()}, output / "latents.pt")
-        frames = measure("video_decode", lambda: self.vae.decode_video(
-            self.video,
-            h3_vae.normalize_latents(video_latents.to(torch.bfloat16), self.vae.video_mean, self.vae.video_std, inverse=True),
-        ))
-        audio = measure("audio_decode", lambda: self._decode_audio(audio_latents)) if self.rank == 0 else None
-        if self.rank == 0:
-            if not torch.isfinite(frames).all() or not torch.isfinite(audio).all():
-                raise RuntimeError("resident decoder returned non-finite output")
-            self.vae.export(frames, audio, output, user_hw=self.user_hw)
+        if self.export_mode == "stream":
+            # Decode audio first because StreamingMP4 writes the WAV before it
+            # starts the bounded RGB producer/FFmpeg consumer pipeline.
+            audio = measure("audio_decode", lambda: self._decode_audio(audio_latents)) if self.rank == 0 else None
+            stream = None
+            if self.rank == 0:
+                from turbodiffusion.h3.stream_ffmpeg import StreamingMP4
+                stream = StreamingMP4(
+                    self.vae, audio, output, height=self.height, width=self.width,
+                    user_hw=self.user_hw, expected_frames=None,
+                )
+                stream.__enter__()
+            try:
+                from turbodiffusion.h3.stream_video_vae import decode_video_to_sink
+                details = measure(
+                    "video_decode",
+                    lambda: decode_video_to_sink(
+                        self, video_latents, stream.submit if stream is not None else None
+                    ),
+                )
+                if self.rank == 0:
+                    details.update(stream.finish())
+            finally:
+                if stream is not None and stream._worker is not None and not stream._closing:
+                    stream.__exit__(None, None, None)
+        else:
+            frames = measure("video_decode", lambda: self.vae.decode_video(
+                self.video,
+                h3_vae.normalize_latents(video_latents.to(torch.bfloat16), self.vae.video_mean, self.vae.video_std, inverse=True),
+            ))
+            audio = measure("audio_decode", lambda: self._decode_audio(audio_latents)) if self.rank == 0 else None
+            if self.rank == 0:
+                if not torch.isfinite(frames).all() or not torch.isfinite(audio).all():
+                    raise RuntimeError("resident decoder returned non-finite output")
+                if self.export_mode == "direct":
+                    from turbodiffusion.h3.fast_export import export_mp4
+                    export_mp4(self.vae, frames, audio, output, user_hw=self.user_hw)
+                else:
+                    self.vae.export(frames, audio, output, user_hw=self.user_hw)
         dist.barrier(device_ids=[self.device.index])
         return {"duration_seconds": duration, "wall_seconds": time.perf_counter() - started, "phases": phases}
 
