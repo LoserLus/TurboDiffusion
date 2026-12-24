@@ -119,6 +119,33 @@ def launch_int8(q, k, v, packed, repair, result, *, library=None):
     return shape, stream
 
 
+
+def _default_repair_library():
+    configured = os.environ.get("RESIDENT_SPARSE_SO")
+    if configured:
+        return configured
+    local = Path(__file__).with_name("libbw_sparse_int_fp16.so")
+    built = Path(__file__).resolve().parents[3] / "build" / "native" / "libbw_sparse_int_fp16.so"
+    return str(next((path for path in (local, built) if path.exists()), local))
+
+
+def supports(q, k, v, scale):
+    return (torch.version.hip is not None and q.is_cuda and
+            q.dtype == k.dtype == v.dtype == torch.bfloat16 and
+            q.shape == k.shape == v.shape and q.shape[0] == 1 and q.shape[-1] == 128 and
+            q.stride(-1) == k.stride(-1) == v.stride(-1) == 1 and
+            (scale is None or abs(float(scale) - 128 ** -0.5) < 1e-5) and
+            torch.cuda.get_device_properties(q.device).gcnArchName.startswith("gfx936"))
+
+
+def forward(q, k, v, mask, *, library=None, repair_library=None):
+    if not supports(q, k, v, 128 ** -0.5):
+        raise ValueError("BW1000 INT8 PV expects gfx936 BF16 [1,H,N,128] tensors")
+    inputs, packed, repair = prepare_int8(q, k, v, mask)
+    output = run_int8(*inputs, packed, repair, library=library,
+                      repair_library=repair_library or _default_repair_library())
+    return output.transpose(1, 2).contiguous()
+
 def run_int8(q, k, v, prepared, repair, *, library=None, repair_library=None):
     (offsets, counts), qk, v_bits = prepared
     if isinstance(v_bits, torch.Tensor):
@@ -127,7 +154,7 @@ def run_int8(q, k, v, prepared, repair, *, library=None, repair_library=None):
     output = torch.empty_like(q, memory_format=torch.contiguous_format)
     shape, stream = launch_int8(q, k, v, prepared, repair, output, library=library)
     retained_v = stationary_repair_values(v, repair)
-    _, fallback = _fp16_stationary_entry_points(repair_library or os.environ["RESIDENT_SPARSE_SO"], False)
+    _, fallback = _fp16_stationary_entry_points(repair_library or _default_repair_library(), False)
     ptrs = tuple(x.data_ptr() for x in (*qk, retained_v, offsets, counts, output))
     error = fallback(*ptrs, ctypes.byref(shape), stream, 0, repair.data_ptr())
     if error:
