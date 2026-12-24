@@ -1,0 +1,15 @@
+[build-system]
+requires = ["setuptools>=61", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "spargeattn-bw1000"
+version = "0.1.0"
+description = "BW1000 Triton/HIP backend for the recommended SpargeAttention interfaces"
+readme = "README.md"
+requires-python = ">=3.10"
+license = {file = "LICENSE"}
+dependencies = ["torch", "triton"]
+
+[tool.setuptools]
+packages = ["spas_sage_attn"]
