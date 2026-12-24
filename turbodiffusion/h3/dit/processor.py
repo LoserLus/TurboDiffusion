@@ -31,6 +31,13 @@ class H3DiTProcessor:
         self.turbo_int8_path = (
             Path(dit_cfg["turbo_int8_path"]) if dit_cfg.get("turbo_int8_path") else None
         )
+        self.channel_mlp_path = (
+            Path(dit_cfg["channel_mlp_path"]) if dit_cfg.get("channel_mlp_path") else None
+        )
+        self.channel_mlp_backend = dit_cfg.get("channel_mlp_backend", "lightop")
+        self.channel_mlp_chunk = int(dit_cfg.get("channel_mlp_chunk", 0))
+        if self.channel_mlp_path and not self.turbo_int8_path:
+            raise ValueError("dit.channel_mlp_path requires dit.turbo_int8_path")
         if self.turbo_int8_path and not dit_cfg.get("adaln_bake_path"):
             raise ValueError("turbo W8A8 checkpoint requires dit.adaln_bake_path")
         self.ulysses_degree = int(dit_cfg.get("ulysses_degree", 8))
@@ -103,10 +110,28 @@ class H3DiTProcessor:
         if self.turbo_int8_path is not None:
             from turbodiffusion.h3.dit.turbo_int8 import apply_turbo_int8, load_fl2va_turbo_int8
 
+            use_channel_mlp = self.channel_mlp_path is not None
             with torch.device("meta"):
-                wrapped = apply_turbo_int8(self.model, quantize=False)
+                wrapped = apply_turbo_int8(
+                    self.model, quantize=False, include_mlp=not use_channel_mlp
+                )
+                if use_channel_mlp:
+                    from turbodiffusion.h3.dit.channel_int8 import wrap_channel_mlp
+                    channel_wrapped = wrap_channel_mlp(
+                        self.model, backend=self.channel_mlp_backend, chunk=self.channel_mlp_chunk
+                    )
+                else:
+                    channel_wrapped = 0
             self._load_adaln_bake(rank=state.rank)
-            load_fl2va_turbo_int8(self.model, self.turbo_int8_path, rank=state.rank)
+            load_fl2va_turbo_int8(
+                self.model, self.turbo_int8_path, rank=state.rank, skip_mlp=use_channel_mlp
+            )
+            if use_channel_mlp:
+                from turbodiffusion.h3.dit.channel_int8 import load_channel_mlp
+                load_channel_mlp(
+                    self.model, self.channel_mlp_path, device=self.device, rank=state.rank,
+                    backend=self.channel_mlp_backend, chunk=self.channel_mlp_chunk,
+                )
             if state.rank == 0:
                 print(f"[dit] turbo W8A8 main-block Linears={wrapped}", flush=True)
             if state.world_size > 1:
