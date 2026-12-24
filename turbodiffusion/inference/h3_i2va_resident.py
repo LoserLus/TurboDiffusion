@@ -73,7 +73,9 @@ class ResidentH3Pipeline:
             ).eval()
             self.text.load_to_device()
 
-        self.dit_cfg["use_offload"] = False
+        # Respect the configured resident/streaming placement.  The reference
+        # BW1000 runner uses the same processor with use_offload=true, while
+        # setting it false remains available for a fully GPU-resident run.
         self.dit = H3DiTProcessor(cfg)
         self.dit.setup()
 
