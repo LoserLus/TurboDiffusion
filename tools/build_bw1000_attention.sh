@@ -23,4 +23,5 @@ ln -sfn libbw_sparse_int_fp16.so "$OUT/libbw_sparse_int.so"
   "$ROOT/turbodiffusion/h3/sparse/bw_sparse_pv.cu" \
   -o "$OUT/libint8_pv.so"
 
-printf '%s\n' "$OUT/libbw_sparse_hip.so" "$OUT/libbw_sparse_int_fp16.so" "$OUT/libint8_pv.so"
+printf '%s\n' "$OUT/libbw_sparse_hip.so" "$OUT/libbw_sparse_int_fp16.so" \
+  "$OUT/libbw_sparse_int_fp16_tail52.so" "$OUT/libint8_pv.so"

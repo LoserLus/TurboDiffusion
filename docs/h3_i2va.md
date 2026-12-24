@@ -77,6 +77,20 @@ from spas_sage_attn import block_sparse_sage2_attn_cuda
 ```
 
 The pinned public revision is `ae5b629ebb41e41f86b3ea2ab5a3283f13ac151a`.
+
+### BW1000 gfx936 INT8 FP16 tail dispatch
+
+On BW1000, the native build can emit an optional stationary FP16-PV library
+with the resident reference's 52-token tail specialization:
+
+```bash
+GPU_ARCH=gfx936 ./tools/build_bw1000_attention.sh build/native
+export BW_SPARSE_INT_TAIL52_SO=$PWD/build/native/libbw_sparse_int_fp16_tail52.so
+```
+
+The adapter selects this library only when the attention sequence length has
+`length % 64 == 52`; explicit `path=` selection still takes precedence. The
+repair pass continues to use the generic BF16-V path.
 Build it with the CUDA toolkit matching PyTorch. On RTX 5090, use CUDA 12.8
 or newer and expose only the intended build GPU architecture:
 
