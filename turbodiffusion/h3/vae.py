@@ -152,7 +152,7 @@ class H3VAEProcessor:
         return model.to(self.device).eval()
 
     @torch.no_grad()
-    def encode_image(self, path, height, width):
+    def encode_image(self, path, height, width, *, run=None):
         from PIL import Image, ImageOps
 
         model = self._load_encoder()
@@ -160,10 +160,13 @@ class H3VAEProcessor:
         with Image.open(path) as image:
             image = ImageOps.exif_transpose(image)
             pixels = np.asarray(image.convert("RGB").resize((width, height), Image.Resampling.LANCZOS))
-        with torch.random.fork_rng(devices=[self.device.index]):
-            torch.manual_seed(42)
-            torch.cuda.manual_seed_all(42)
-            latent = model.encode_images([pixels], use_fp16_latent=True)[0]
+        def forward():
+            with torch.random.fork_rng(devices=[self.device.index]):
+                torch.manual_seed(42)
+                torch.cuda.manual_seed_all(42)
+                return model.encode_images([pixels], use_fp16_latent=True)[0]
+
+        latent = forward() if run is None else run("image_encode", forward)
         if latent.ndim == 4:
             latent = latent.unsqueeze(0)
         if latent.ndim != 5:
@@ -175,7 +178,7 @@ class H3VAEProcessor:
         return latent
 
     @torch.no_grad()
-    def decode(self, video_latents, audio_latents):
+    def prepare_video_decoder(self, video_latents):
         video = self.video_module.MiniMaxH3VideoVAE.from_pretrained(str(self.video_path))
         video.to(device=self.device, dtype=torch.bfloat16).eval()
         if self.video_precision == "w8a8":
@@ -188,6 +191,10 @@ class H3VAEProcessor:
                               video_latents.shape[-1] * 16, decode=True)
         z = normalize_latents(video_latents.to(self.device, torch.bfloat16),
                               self.video_mean, self.video_std, inverse=True)
+        return video, z
+
+    @torch.no_grad()
+    def decode_video(self, video, z):
         frames = video.decode_base(z)
         if isinstance(frames, tuple):
             frames = frames[0]
@@ -195,22 +202,29 @@ class H3VAEProcessor:
             pixels_to_uint8(frames, self.video_config.get("pixel_norm_type", "imagenet"))
             if self.rank == 0 else None
         )
-        del video, z
+        return frames
+
+    @torch.no_grad()
+    def prepare_audio_decoder(self, audio_latents):
+        module = load_vae_module(self.audio_path, "audio", trust_model_code=self.trust)
+        vae = module.MiniMaxH3AudioVAE.from_pretrained(str(self.audio_path)).to(self.device).eval()
+        mean, std = _stats(self.audio_path)
+        z = audio_latents.float().transpose(1, 2).contiguous()
+        return vae, normalize_latents(z, mean, std, inverse=True).to(self.device)
+
+    @torch.no_grad()
+    def decode_audio(self, vae, z):
+        audio = vae.decode(z)
+        if isinstance(audio, tuple):
+            audio = audio[0]
+        return audio.cpu()
+
+    @torch.no_grad()
+    def decode(self, video_latents, audio_latents):
+        frames = self.decode_video(*self.prepare_video_decoder(video_latents))
         gc.collect()
         torch.cuda.empty_cache()
-        audio = None
-        if self.rank == 0:
-            module = load_vae_module(self.audio_path, "audio", trust_model_code=self.trust)
-            vae = module.MiniMaxH3AudioVAE.from_pretrained(str(self.audio_path)).to(self.device).eval()
-            mean, std = _stats(self.audio_path)
-            z = audio_latents.float().transpose(1, 2).contiguous()
-            z = normalize_latents(z, mean, std, inverse=True)
-            audio = vae.decode(z.to(self.device))
-            if isinstance(audio, tuple):
-                audio = audio[0]
-            audio = audio.cpu()
-            del vae, z
-            torch.cuda.empty_cache()
+        audio = self.decode_audio(*self.prepare_audio_decoder(audio_latents)) if self.rank == 0 else None
         return frames, audio
 
     def export(self, frames, audio, output_dir, *, user_hw=None, fps=24):

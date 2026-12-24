@@ -12,7 +12,7 @@ from .group import build
 
 
 @torch.no_grad()
-def encode_prompt(cfg: dict, prompt: str) -> torch.Tensor:
+def encode_prompt(cfg: dict, prompt: str, *, run=None) -> torch.Tensor:
     from transformers import AutoProcessor
 
     te = cfg["text_encoder"]
@@ -41,7 +41,10 @@ def encode_prompt(cfg: dict, prompt: str) -> torch.Tensor:
     ids = inputs["input_ids"][0]
     if "attention_mask" in inputs:
         ids = ids[:int(inputs["attention_mask"][0].sum())]
-    embeds = model.encode_ids(ids).detach().to(dtype=torch.bfloat16).contiguous().cpu()
+    def forward():
+        return model.encode_ids(ids).detach().to(dtype=torch.bfloat16).contiguous().cpu()
+
+    embeds = forward() if run is None else run("text_encode", forward)
     del model, processor
     gc.collect()
     torch.cuda.empty_cache()
