@@ -41,6 +41,20 @@ class ResidentH3Pipeline:
         self.text_cfg = cfg["text_encoder"]
         self.dit_cfg = cfg["dit"]
         self.vae_cfg = cfg["vae"]
+
+        # BW1000 reference dispatch uses INT8 Q/K with FP16 PV. Keep an
+        # explicit environment override for diagnostics, but select the native
+        # backend automatically on gfx936 instead of silently falling back to
+        # the generic SpargeAttn path.
+        requested_backend = os.environ.get("RESIDENT_ATTN_BACKEND")
+        if requested_backend:
+            self.dit_cfg["attn_backend"] = requested_backend
+        elif torch.version.hip is not None and torch.cuda.get_device_properties(device).gcnArchName.startswith("gfx936"):
+            self.dit_cfg["attn_backend"] = "sparge_attn_int8_fp16"
+        sparse_dir = Path(__file__).resolve().parents[2] / "h3" / "sparse"
+        tail52 = sparse_dir / "libbw_sparse_int_fp16_tail52.so"
+        if tail52.is_file():
+            os.environ.setdefault("BW_SPARSE_INT_TAIL52_SO", str(tail52))
         self.export_mode = os.environ.get("RESIDENT_EXPORT_MODE", self.vae_cfg.get("export_mode", "legacy"))
         if self.export_mode not in {"legacy", "direct", "stream"}:
             raise ValueError(f"Unknown resident export mode: {self.export_mode}")
