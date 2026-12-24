@@ -78,6 +78,10 @@ class H3DiTProcessor:
         self.offloader: BlockOffloader | None = None
 
     def setup(self) -> None:
+        # A processor may be released and initialized again in a long-lived
+        # service; each setup needs fresh patch/context stacks.
+        self._packed_comm_stack = ExitStack()
+        self._fusion_stack = ExitStack()
         arch = H3DiTConfig.from_json(str(self.model_dir / "config.json"))
         state = init_parallel(
             ulysses_degree=self.ulysses_degree,
