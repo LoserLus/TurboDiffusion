@@ -147,6 +147,26 @@ class ResidentH3Pipeline:
             self.audio = module.MiniMaxH3AudioVAE.from_pretrained(str(self.vae.audio_path)).to(device).eval()
             self.audio_mean, self.audio_std = h3_vae._stats(self.vae.audio_path)
         dist.barrier(device_ids=[device.index])
+        self._closed = False
+
+    def close(self) -> None:
+        """Release resident model state without tearing down the process group."""
+        if self._closed:
+            return
+        self._closed = True
+        if self.dit is not None:
+            self.dit.release()
+        if self.vae is not None:
+            self.vae.close()
+        for name in ("image_encoder", "video", "audio", "text"):
+            if hasattr(self, name):
+                setattr(self, name, None)
+        self.audio_mean = self.audio_std = None
+        import gc
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+            torch.cuda.ipc_collect()
 
     @torch.no_grad()
     def _text_encode(self, prompt: str) -> torch.Tensor:
@@ -225,6 +245,10 @@ class ResidentH3Pipeline:
         else:
             self.vae.export(frames, audio, output, user_hw=self.user_hw)
             details = {}
+        sync_started = time.perf_counter()
+        with (output / "i2va.mp4").open("rb") as stream:
+            os.fsync(stream.fileno())
+        details["fsync_seconds"] = time.perf_counter() - sync_started
         return details
 
     @torch.no_grad()
@@ -241,11 +265,17 @@ class ResidentH3Pipeline:
                         self.vae, audio, output, height=h, width=w, user_hw=self.user_hw,
                     ))
                 writer.submit(chunk)
+            decode_started = time.perf_counter()
             details = decode_video_to_sink(self, latent, submit if self.rank == 0 else None)
+            torch.cuda.synchronize(self.device)
             if self.rank == 0:
+                details["video_decode_seconds"] = time.perf_counter() - decode_started
                 if writer is None:
                     raise RuntimeError("streaming VAE produced no frames")
+                export_started = time.perf_counter()
+                details["mp4_export_seconds"] = 0.0
                 details.update(writer.finish())
+                details["mp4_export_seconds"] = time.perf_counter() - export_started
             return details
 
     @torch.no_grad()
@@ -276,7 +306,9 @@ class ResidentH3Pipeline:
             torch.save({"video_latents": video_latents.cpu(), "audio_latents": audio_latents.cpu()}, output / "latents.pt")
         if self.export_mode == "stream":
             audio = measure("audio_decode", lambda: self._decode_audio(audio_latents)) if self.rank == 0 else None
-            details = measure("video_decode", lambda: self._stream_video(video_latents, audio, output))
+            details = self._stream_video(video_latents, audio, output)
+            phases["video_decode"] = details.get("video_decode_seconds", 0.0)
+            phases["mp4_export"] = details.get("mp4_export_seconds", 0.0)
         else:
             frames = measure("video_decode", lambda: self._decode_video(video_latents))
             audio = measure("audio_decode", lambda: self._decode_audio(audio_latents)) if self.rank == 0 else None
@@ -321,8 +353,12 @@ def main() -> None:
                 print("[resident] " + json.dumps(result), flush=True)
         dist.barrier(device_ids=[device.index])
     finally:
-        stack.close()
-        dist.destroy_process_group()
+        try:
+            if "pipeline" in locals():
+                pipeline.close()
+        finally:
+            stack.close()
+            dist.destroy_process_group()
 
 
 if __name__ == "__main__":
