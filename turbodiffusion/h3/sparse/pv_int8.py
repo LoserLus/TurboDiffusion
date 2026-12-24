@@ -93,7 +93,9 @@ def prepare_int8(q, k, v, mask, *, value_packer=pack_values):
 
 @lru_cache(maxsize=4)
 def _entry_point(library=None):
-    default = Path(__file__).with_name("libint8_pv.so")
+    local = Path(__file__).with_name("libint8_pv.so")
+    built = Path(__file__).resolve().parents[3] / "build" / "native" / "libint8_pv.so"
+    default = next((path for path in (local, built) if path.exists()), local)
     lib = ctypes.CDLL(library or os.environ.get("H3_INT8_PV_SO", str(default)))
     launch = lib.bw_sparse_int_block_int8_pv
     launch.argtypes = [ctypes.c_void_p] * 9 + [

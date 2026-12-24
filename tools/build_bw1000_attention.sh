@@ -12,6 +12,11 @@ mkdir -p "$OUT"
 
 "$HIPCC" -shared -fPIC -O3 --offload-arch="$GPU_ARCH" \
   "$ROOT/turbodiffusion/h3/sparse/bw_sparse_int.cu" \
-  -o "$OUT/libbw_sparse_int.so"
+  -o "$OUT/libbw_sparse_int_fp16.so"
+ln -sfn libbw_sparse_int_fp16.so "$OUT/libbw_sparse_int.so"
 
-printf %s\n "$OUT/libbw_sparse_hip.so" "$OUT/libbw_sparse_int.so"
+"$HIPCC" -shared -fPIC -O3 --offload-arch="$GPU_ARCH" \
+  "$ROOT/turbodiffusion/h3/sparse/bw_sparse_pv.cu" \
+  -o "$OUT/libint8_pv.so"
+
+printf '%s\n' "$OUT/libbw_sparse_hip.so" "$OUT/libbw_sparse_int_fp16.so" "$OUT/libint8_pv.so"

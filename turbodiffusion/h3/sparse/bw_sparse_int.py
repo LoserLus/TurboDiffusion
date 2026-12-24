@@ -9,9 +9,15 @@ import torch
 from .bw_sparse_hip import _Shape
 
 
+def _default_library(name):
+    local = Path(__file__).with_name(name)
+    built = Path(__file__).resolve().parents[3] / "build" / "native" / name
+    return next((path for path in (local, built) if path.exists()), local)
+
+
 @lru_cache(maxsize=1)
 def _entry_point():
-    default = Path(__file__).with_name("libbw_sparse_int.so")
+    default = _default_library("libbw_sparse_int.so")
     lib = ctypes.CDLL(os.environ.get("BW_SPARSE_INT_SO", str(default)))
     launch = lib.bw_sparse_int_forward
     launch.argtypes = [ctypes.c_void_p] * 6 + [ctypes.POINTER(_Shape), ctypes.c_void_p,
@@ -33,7 +39,7 @@ def _stationary_entry_point(path):
 
 def forward_stationary(q, k, v, prepared, repair, *, caption=False, path=None):
     """Run the guarded fixed-shift experiment on output of prepare_guarded_stationary."""
-    default = Path(__file__).with_name("libbw_sparse_int.so")
+    default = _default_library("libbw_sparse_int.so")
     launch = _stationary_entry_point(path or os.environ.get("BW_SPARSE_INT_SO", str(default)))
     (offsets, counts), qk, packed_v = prepared
     _, length, heads, _ = q.shape
@@ -65,7 +71,7 @@ def forward_stationary_fp16(q, k, v, prepared, repair, *, caption=False, path=No
     """Run adaptive-shift FP16 PV, then repack BF16 V for heads that need online fallback."""
     from .bw_sparse_attn import stationary_repair_values
 
-    default = Path(__file__).with_name("libbw_sparse_int_fp16.so")
+    default = _default_library("libbw_sparse_int_fp16.so")
     fast, fallback = _fp16_stationary_entry_points(path or str(default), block_screen)
     (offsets, counts), qk, packed_v = prepared
     _, length, heads, _ = q.shape
@@ -96,7 +102,7 @@ def _buffers(q, bits):
 
 def prepare_qk(q, k, *, bits):
     """Expose the actual quantized Q/K bytes and scales for numerical verification."""
-    default = Path(__file__).with_name("libbw_sparse_int.so")
+    default = _default_library("libbw_sparse_int.so")
     prepare = ctypes.CDLL(os.environ.get("BW_SPARSE_INT_SO", str(default))).bw_sparse_int_prepare_qk
     prepare.argtypes = [ctypes.c_void_p] * 2 + [ctypes.POINTER(_Shape), ctypes.c_void_p, ctypes.c_int] + [ctypes.c_void_p] * 4
     prepare.restype = ctypes.c_int

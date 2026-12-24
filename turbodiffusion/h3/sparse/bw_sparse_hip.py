@@ -21,7 +21,7 @@ def _library_path():
         return configured
     candidates = (
         Path(__file__).with_name("libbw_sparse_hip.so"),
-        Path(__file__).resolve().parents[2] / "build" / "native" / "libbw_sparse_hip.so",
+        Path(__file__).resolve().parents[3] / "build" / "native" / "libbw_sparse_hip.so",
     )
     for candidate in candidates:
         if candidate.exists():
