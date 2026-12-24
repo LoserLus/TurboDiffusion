@@ -10,12 +10,15 @@ import argparse
 import json
 import os
 import time
+from contextlib import ExitStack
 from pathlib import Path
 
 import numpy as np
 import torch
 import torch.distributed as dist
 import yaml
+from torch import nn
+from torch.func import functional_call
 from PIL import Image, ImageOps
 from transformers import AutoProcessor
 
@@ -31,9 +34,23 @@ def _module_bytes(module) -> int:
     return sum(t.numel() * t.element_size() for t in (*module.parameters(), *module.buffers()))
 
 
+class _HostTextLayer(nn.Module):
+    """Stage one immutable text layer to GPU at a time for resident streaming."""
+    def __init__(self, layer):
+        super().__init__()
+        self.layer = layer
+
+    def forward(self, hidden, **kwargs):
+        state = {name: tensor.to(hidden.device) for name, tensor in (
+            *self.layer.named_parameters(), *self.layer.named_buffers()
+        )}
+        return functional_call(self.layer, state, (hidden,), kwargs, strict=True)
+
+
 class ResidentH3Pipeline:
-    def __init__(self, cfg: dict, device: torch.device):
+    def __init__(self, cfg: dict, device: torch.device, stack: ExitStack | None = None):
         self.cfg = cfg
+        self._stack = stack or ExitStack()
         self.device = device
         self.rank = dist.get_rank()
         self.world = dist.get_world_size()
@@ -83,12 +100,28 @@ class ResidentH3Pipeline:
         tokenizer_path = text_path if (text_path / "processor_config.json").is_file() else text_path.parent / "processor"
         self.tokenizer = AutoProcessor.from_pretrained(str(tokenizer_path))
         self.text_group = dist.new_group(ranks=text_ranks)
+        self.text_placement = {"cuda_bytes": 0, "host_bytes": 0, "host_layers": 0}
         if self.rank in text_ranks:
             group = EncoderGroup(tp_size, text_ranks.index(self.rank), self.text_group)
             self.text = MiniMaxH3Qwen3VLEncoder(
                 self.text_cfg["model_path"], device=device, load_model=True, encoder_group=group,
             ).eval()
-            self.text.load_to_device()
+            core = self.text.text_model
+            for module in (core.embed_tokens, core.rotary_emb):
+                module.to(device)
+                self.text_placement["cuda_bytes"] += _module_bytes(module)
+            # Keep only the configured prefix on GPU; remaining immutable layers
+            # are staged through functional_call during text encoding.
+            budget = int(self.text_cfg.get("gpu_memory_gib", 24)) * (1 << 30)
+            for index, layer in enumerate(core.layers):
+                size = _module_bytes(layer)
+                if self.text_placement["cuda_bytes"] + size <= budget:
+                    layer.to(device)
+                    self.text_placement["cuda_bytes"] += size
+                else:
+                    core.layers[index] = _HostTextLayer(layer)
+                    self.text_placement["host_bytes"] += size
+                    self.text_placement["host_layers"] += 1
 
         # Respect the configured resident/streaming placement.  The reference
         # BW1000 runner uses the same processor with use_offload=true, while
@@ -125,7 +158,7 @@ class ResidentH3Pipeline:
         if "attention_mask" in inputs:
             ids = ids[: int(inputs["attention_mask"][0].sum())]
         if self.rank in range(self.text_root, self.world):
-            embeds = self.text._encode(ids).detach().to(self.device, dtype=torch.bfloat16).contiguous()
+            embeds = self.text._encode(ids).to(self.device, dtype=torch.bfloat16).contiguous()
         else:
             embeds = torch.empty(
                 (ids.numel(), int(self.text_cfg.get("text_dim", 5120))),
@@ -170,6 +203,52 @@ class ResidentH3Pipeline:
         return audio.cpu()
 
     @torch.no_grad()
+    def _decode_video(self, latent: torch.Tensor) -> torch.Tensor:
+        z = h3_vae.normalize_latents(
+            latent.to(torch.bfloat16), self.vae.video_mean, self.vae.video_std, inverse=True,
+        )
+        return self.vae.decode_video(self.video, z)
+
+    @torch.no_grad()
+    def _decode_audio(self, latent: torch.Tensor) -> torch.Tensor:
+        z = latent.float().cpu().transpose(1, 2).contiguous()
+        z = h3_vae.normalize_latents(z, self.audio_mean, self.audio_std, inverse=True).to(self.device)
+        audio = self.audio.decode(z)
+        if isinstance(audio, tuple):
+            audio = audio[0]
+        return audio.cpu()
+
+    def _export(self, mode: str, frames, audio, output: Path) -> dict:
+        if mode == "direct":
+            from turbodiffusion.h3.fast_export import export_mp4
+            details = export_mp4(self.vae, frames, audio, output, user_hw=self.user_hw)
+        else:
+            self.vae.export(frames, audio, output, user_hw=self.user_hw)
+            details = {}
+        return details
+
+    @torch.no_grad()
+    def _stream_video(self, latent, audio, output: Path) -> dict:
+        from turbodiffusion.h3.stream_ffmpeg import StreamingMP4
+        from turbodiffusion.h3.stream_video_vae import decode_video_to_sink
+        writer = None
+        with ExitStack() as stack:
+            def submit(chunk):
+                nonlocal writer
+                if writer is None:
+                    h, w = chunk.shape[-2:]
+                    writer = stack.enter_context(StreamingMP4(
+                        self.vae, audio, output, height=h, width=w, user_hw=self.user_hw,
+                    ))
+                writer.submit(chunk)
+            details = decode_video_to_sink(self, latent, submit if self.rank == 0 else None)
+            if self.rank == 0:
+                if writer is None:
+                    raise RuntimeError("streaming VAE produced no frames")
+                details.update(writer.finish())
+            return details
+
+    @torch.no_grad()
     def request(self, image: str, prompt: str, output: Path, duration: float) -> dict:
         output.mkdir(parents=True, exist_ok=False) if self.rank == 0 else None
         dist.barrier(device_ids=[self.device.index])
@@ -196,44 +275,17 @@ class ResidentH3Pipeline:
         if self.rank == 0:
             torch.save({"video_latents": video_latents.cpu(), "audio_latents": audio_latents.cpu()}, output / "latents.pt")
         if self.export_mode == "stream":
-            # Decode audio first because StreamingMP4 writes the WAV before it
-            # starts the bounded RGB producer/FFmpeg consumer pipeline.
             audio = measure("audio_decode", lambda: self._decode_audio(audio_latents)) if self.rank == 0 else None
-            stream = None
-            if self.rank == 0:
-                from turbodiffusion.h3.stream_ffmpeg import StreamingMP4
-                stream = StreamingMP4(
-                    self.vae, audio, output, height=self.height, width=self.width,
-                    user_hw=self.user_hw, expected_frames=None,
-                )
-                stream.__enter__()
-            try:
-                from turbodiffusion.h3.stream_video_vae import decode_video_to_sink
-                details = measure(
-                    "video_decode",
-                    lambda: decode_video_to_sink(
-                        self, video_latents, stream.submit if stream is not None else None
-                    ),
-                )
-                if self.rank == 0:
-                    details.update(stream.finish())
-            finally:
-                if stream is not None and stream._worker is not None and not stream._closing:
-                    stream.__exit__(None, None, None)
+            details = measure("video_decode", lambda: self._stream_video(video_latents, audio, output))
         else:
-            frames = measure("video_decode", lambda: self.vae.decode_video(
-                self.video,
-                h3_vae.normalize_latents(video_latents.to(torch.bfloat16), self.vae.video_mean, self.vae.video_std, inverse=True),
-            ))
+            frames = measure("video_decode", lambda: self._decode_video(video_latents))
             audio = measure("audio_decode", lambda: self._decode_audio(audio_latents)) if self.rank == 0 else None
             if self.rank == 0:
                 if not torch.isfinite(frames).all() or not torch.isfinite(audio).all():
                     raise RuntimeError("resident decoder returned non-finite output")
-                if self.export_mode == "direct":
-                    from turbodiffusion.h3.fast_export import export_mp4
-                    export_mp4(self.vae, frames, audio, output, user_hw=self.user_hw)
-                else:
-                    self.vae.export(frames, audio, output, user_hw=self.user_hw)
+                measure_export = time.perf_counter()
+                self._export(self.export_mode, frames, audio, output)
+                details = {"export_seconds": time.perf_counter() - measure_export}
         dist.barrier(device_ids=[self.device.index])
         return {"duration_seconds": duration, "wall_seconds": time.perf_counter() - started, "phases": phases}
 
@@ -250,8 +302,11 @@ def main() -> None:
     device = torch.device("cuda", local)
     torch.cuda.set_device(device)
     dist.init_process_group("nccl", device_id=device)
+    stack = ExitStack()
     try:
-        pipeline = ResidentH3Pipeline(cfg, device)
+        pipeline = ResidentH3Pipeline(cfg, device, stack)
+        if pipeline.rank == 0:
+            print("[resident-placement] " + json.dumps(pipeline.text_placement), flush=True)
         if args.warmup:
             warmup = args.output / "warmup"
             pipeline.request(cfg["sample"]["image"], cfg["sample"]["prompt"], warmup, args.durations[0])
@@ -266,6 +321,7 @@ def main() -> None:
                 print("[resident] " + json.dumps(result), flush=True)
         dist.barrier(device_ids=[device.index])
     finally:
+        stack.close()
         dist.destroy_process_group()
 
 
