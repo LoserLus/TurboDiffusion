@@ -52,7 +52,7 @@ def attention_fn(
     if q.ndim != 4:
         raise ValueError(f"expected [B,S,H,D], got {tuple(q.shape)}")
     q, k, v = (x.transpose(1, 2).contiguous() for x in (q, k, v))
-    if backend in ("sparge_attn", "bw_sparse_hip"):
+    if backend in ("sparge_attn", "sparge_attn_int8_fp16", "bw_sparse_hip"):
         topk = float(sparge_attn_topk)
         pre, post = int(sparge_attn_pre_sink_length), int(sparge_attn_post_sink_length)
         if not 0 < topk <= 1:
@@ -90,6 +90,11 @@ def attention_fn(
                     q_nhd, k_nhd, v_nhd, offsets, counts,
                     config=int(os.environ.get("BW_SPARSE_HIP_CONFIG", "7")),
                 ).transpose(1, 2).contiguous()
+            elif backend == "sparge_attn_int8_fp16":
+                from turbodiffusion.h3.sparse import explicit
+                if not explicit.supports(q, k, v, scale):
+                    raise ValueError("sparge_attn_int8_fp16 requires gfx936 BF16 HND tensors")
+                out = explicit.forward(q, k, v, mask).transpose(1, 2).contiguous()
             else:
                 try:
                     from spas_sage_attn import block_sparse_sage2_attn_cuda

@@ -82,7 +82,7 @@ class H3DiTProcessor:
         if state.rank == 0:
             print(f"[dit] gpu={gpu} weights={'W8A8' if self.turbo_int8_path else 'BF16'}")
             extra = ""
-            if self.attn_backend in ("sparge_attn", "bw_sparse_hip"):
+            if self.attn_backend in ("sparge_attn", "sparge_attn_int8_fp16", "bw_sparse_hip"):
                 extra = (
                     f" sparge_topk={self.sparge_attn_topk} "
                     f"pre_sink={self.sparge_attn_pre_sink} post_sink={self.sparge_attn_post_sink}"
@@ -212,7 +212,7 @@ class H3DiTProcessor:
             self.model.to(self.device)
 
         # SpargeAttn defaults (pre_sink refined per-sample when set to "auto")
-        if self.attn_backend in ("sparge_attn", "bw_sparse_hip"):
+        if self.attn_backend in ("sparge_attn", "sparge_attn_int8_fp16", "bw_sparse_hip"):
             pre = 0 if self.sparge_attn_pre_sink == "auto" else int(self.sparge_attn_pre_sink)
             self.model.configure_sparge(
                 topk=self.sparge_attn_topk,
@@ -309,7 +309,7 @@ class H3DiTProcessor:
 
     def _apply_sparge_sinks(self, packed: PackedBatch) -> None:
         """Dense-attend conditioning tokens (text/audio, + keyframe for I2VA)."""
-        if self.model is None or self.attn_backend not in ("sparge_attn", "bw_sparse_hip"):
+        if self.model is None or self.attn_backend not in ("sparge_attn", "sparge_attn_int8_fp16", "bw_sparse_hip"):
             return
         if self.sparge_attn_pre_sink == "auto":
             # Dense-attend everything before target video rows.
