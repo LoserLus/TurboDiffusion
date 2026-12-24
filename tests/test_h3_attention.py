@@ -60,7 +60,8 @@ class H3AttentionTest(unittest.TestCase):
         ):
             with self.subTest(arch=arch, length=length):
                 q = torch.randn(1, length, 2, 64)
-                nq, nk = (length + block_q - 1) // block_q, (length + block_k - 1) // block_k
+                expected_block_q, expected_block_k = ((128, 64) if torch.version.hip else (block_q, block_k))
+                nq, nk = (length + expected_block_q - 1) // expected_block_q, (length + expected_block_k - 1) // expected_block_k
                 mask = torch.zeros(1, 2, nq, nk, dtype=torch.int8)
                 pooling = types.ModuleType("turbodiffusion.h3.pooling")
                 pooling.get_block_map = Mock(return_value=(mask, None, None))
@@ -86,7 +87,7 @@ class H3AttentionTest(unittest.TestCase):
                 self.assertTrue(mask[..., :, 0].all())
                 self.assertFalse(mask[..., 1:, 1:].any())
                 pool_args, pool_kw = pooling.get_block_map.call_args
-                self.assertEqual(pool_kw, {"BLKQ": block_q, "BLKK": block_k})
+                self.assertEqual(pool_kw, {"BLKQ": expected_block_q, "BLKK": expected_block_k})
                 self.assertEqual(int(pool_args[2] * nk), 1)
 
     def test_public_api_uses_unpadded_suffix_sink_lengths(self):
@@ -94,7 +95,8 @@ class H3AttentionTest(unittest.TestCase):
         for arch, block_q, block_k in (((12, 0), 128, 64), ((9, 0), 64, 128)):
             with self.subTest(arch=arch):
                 q = torch.randn(1, length, 2, 64)
-                nq, nk = (length + block_q - 1) // block_q, (length + block_k - 1) // block_k
+                expected_block_q, expected_block_k = ((128, 64) if torch.version.hip else (block_q, block_k))
+                nq, nk = (length + expected_block_q - 1) // expected_block_q, (length + expected_block_k - 1) // expected_block_k
                 mask = torch.zeros(1, 2, nq, nk, dtype=torch.int8)
                 pooling = types.ModuleType("turbodiffusion.h3.pooling")
                 pooling.get_block_map = Mock(return_value=(mask, None, None))
@@ -104,7 +106,7 @@ class H3AttentionTest(unittest.TestCase):
                     "spas_sage_attn": public, "turbodiffusion.h3.pooling": pooling,
                 }), patch("torch.cuda.get_device_capability", return_value=arch):
                     attention_fn(q, q, q, backend="sparge_attn", sparge_attn_post_sink_length=post)
-                dense = mask.bool().repeat_interleave(block_q, -2).repeat_interleave(block_k, -1)
+                dense = mask.bool().repeat_interleave(expected_block_q, -2).repeat_interleave(expected_block_k, -1)
                 dense = dense[..., :length, :length]
                 self.assertTrue(dense[..., -post:, :].all())
                 self.assertTrue(dense[..., :, -post:].all())
