@@ -50,3 +50,15 @@ sample:
   duration_seconds: 5.0
   seed: 0
   prompt: ''
+
+# Optional BW1000 resident/streaming optimizations:
+# dit:
+#   use_fused_rope: true
+#   use_fused_swiglu: true
+#   use_fused_adaln: true
+# vae:
+#   video_decoder_precision: channel
+#   video_channel_ops: [rms, silu]
+#   video_fused_rope: true
+#   tile_size: 320
+#   export_mode: stream
