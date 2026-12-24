@@ -68,13 +68,20 @@ def _fp16_stationary_entry_points(path, block_screen):
 
 
 def forward_stationary_fp16(q, k, v, prepared, repair, *, caption=False, path=None, block_screen=False):
-    """Run adaptive-shift FP16 PV, then repack BF16 V for heads that need online fallback."""
+    """Run adaptive-shift FP16 PV, then repack BF16 V for heads that need online fallback.
+
+    When ``BW_SPARSE_INT_TAIL52_SO`` is configured, the reference-specialized
+    library is selected automatically for sequence lengths ending in 52.
+    ``path`` remains an explicit override for resident experiments.
+    """
     from .bw_sparse_attn import stationary_repair_values
 
     default = _default_library("libbw_sparse_int_fp16.so")
-    fast, fallback = _fp16_stationary_entry_points(path or str(default), block_screen)
     (offsets, counts), qk, packed_v = prepared
     _, length, heads, _ = q.shape
+    if path is None and length % 64 == 52:
+        path = os.environ.get("BW_SPARSE_INT_TAIL52_SO")
+    fast, fallback = _fp16_stationary_entry_points(path or str(default), block_screen)
     shape = _Shape(length, heads, *offsets.shape[-2:], q.stride(1), q.stride(2),
                    k.stride(1), k.stride(2), v.stride(1), v.stride(2))
     result = torch.empty_like(q, memory_format=torch.contiguous_format)

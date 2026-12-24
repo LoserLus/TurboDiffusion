@@ -1612,6 +1612,15 @@ void launch_int8_block_scale(const uint8_t* q, const uint8_t* k, const float* qs
         sparse_int<8,true,false,layout,kNoPrefetch,true,4,false,2,true,direct,
                    kQueryRows,false,compact_dots,4,tune,kWidth,1,true,1,half_pv,GuardMode,AdaptivePolicy>
             <<<grid,kThreads,0,stream>>>(q,k,qs,ks,v,nullptr,offsets,counts,out,shape,repair,wave_updates);
+#if defined(BW_SPARSE_TAIL52)
+    } else if (GuardMode == 1 && tail == 52) {
+        // Reference BW1000 resident builds specialize the common 52-token tail.
+        // Keep this branch limited to the stationary FP16-PV path; the repair
+        // kernel remains the generic tail implementation.
+        sparse_int<8,true,false,layout,kNoPrefetch,true,4,false,2,true,direct,
+                   kQueryRows,false,compact_dots,4,tune,kWidth,52,true,1,half_pv,GuardMode,AdaptivePolicy>
+            <<<grid,kThreads,0,stream>>>(q,k,qs,ks,v,nullptr,offsets,counts,out,shape,repair,wave_updates);
+#endif
     } else if (tail) {
         sparse_int<8,true,false,layout,kNoPrefetch,true,4,false,2,true,direct,
                    kQueryRows,false,compact_dots,4,tune,kWidth,0,true,1,half_pv,GuardMode,AdaptivePolicy>

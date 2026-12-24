@@ -13,6 +13,10 @@ mkdir -p "$OUT"
 "$HIPCC" -shared -fPIC -O3 --offload-arch="$GPU_ARCH" \
   "$ROOT/turbodiffusion/h3/sparse/bw_sparse_int.cu" \
   -o "$OUT/libbw_sparse_int_fp16.so"
+"$HIPCC" -shared -fPIC -O3 --offload-arch="$GPU_ARCH" \
+  -DBW_SPARSE_TAIL52=1 \
+  "$ROOT/turbodiffusion/h3/sparse/bw_sparse_int.cu" \
+  -o "$OUT/libbw_sparse_int_fp16_tail52.so"
 ln -sfn libbw_sparse_int_fp16.so "$OUT/libbw_sparse_int.so"
 
 "$HIPCC" -shared -fPIC -O3 --offload-arch="$GPU_ARCH" \
