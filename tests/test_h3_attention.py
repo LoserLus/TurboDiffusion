@@ -139,6 +139,24 @@ class H3AttentionTest(unittest.TestCase):
             with self.subTest(kw=kw), self.assertRaises(ValueError):
                 attention_fn(q, q, q, backend="sparge_attn", **kw)
 
+    def test_int8_fp16_backend_preserves_sequence_head_layout(self):
+        q = torch.randn(1, 128, 2, 128)
+        internal = q.transpose(1, 2).contiguous()
+        mask = torch.zeros(1, 2, 1, 2, dtype=torch.int8)
+        pooling = types.ModuleType("turbodiffusion.h3.pooling")
+        pooling.get_block_map = Mock(return_value=(mask, None, None))
+        from turbodiffusion.h3.sparse import explicit
+
+        with patch.dict(sys.modules, {"turbodiffusion.h3.pooling": pooling}), \
+             patch.object(torch.version, "hip", "7.2"), \
+             patch.object(explicit, "supports", return_value=True), \
+             patch.object(explicit, "forward", return_value=internal) as forward:
+            out = attention_fn(q, q, q, backend="sparge_attn_int8_fp16")
+
+        torch.testing.assert_close(out, q)
+        forward.assert_called_once()
+        self.assertEqual(forward.call_args.args[0].shape, (1, 2, 128, 128))
+
     @unittest.skipUnless(torch.cuda.is_available(), "CUDA required")
     def test_partial_block_pooling_matches_reference(self):
         from turbodiffusion.h3.pooling import mean_pool

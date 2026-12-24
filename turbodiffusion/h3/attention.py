@@ -101,7 +101,9 @@ def attention_fn(
                 from turbodiffusion.h3.sparse import explicit
                 if not explicit.supports(q, k, v, scale):
                     raise ValueError("sparge_attn_int8_fp16 requires gfx936 BF16 HND tensors")
-                out = explicit.forward(q, k, v, mask).transpose(1, 2).contiguous()
+                # ``explicit.forward`` already returns HND layout.  The common
+                # return below converts it back to the caller's [B,S,H,D] layout.
+                out = explicit.forward(q, k, v, mask)
             elif backend == "sparge_attn_int8_pv":
                 from turbodiffusion.h3.sparse import pv_int8
                 if not pv_int8.supports(q, k, v, scale):

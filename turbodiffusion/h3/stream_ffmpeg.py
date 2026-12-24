@@ -9,7 +9,7 @@ import time
 
 import torch
 
-from fast_export import encode_mp4, frame_batches, pack_rgb24, write_wav
+from .fast_export import encode_mp4, frame_batches, pack_rgb24, write_wav
 
 
 _END = object()

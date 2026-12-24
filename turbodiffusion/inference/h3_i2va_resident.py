@@ -304,11 +304,19 @@ class ResidentH3Pipeline:
         ))
         if self.rank == 0:
             torch.save({"video_latents": video_latents.cpu(), "audio_latents": audio_latents.cpu()}, output / "latents.pt")
+        stream_details = None
         if self.export_mode == "stream":
             audio = measure("audio_decode", lambda: self._decode_audio(audio_latents)) if self.rank == 0 else None
             details = self._stream_video(video_latents, audio, output)
             phases["video_decode"] = details.get("video_decode_seconds", 0.0)
             phases["mp4_export"] = details.get("mp4_export_seconds", 0.0)
+            # Keep the streaming frame/chunk accounting beside timing.json so
+            # output validation can distinguish a complete stream from a file
+            # that merely exists after FFmpeg returns.
+            stream_details = {
+                key: value for key, value in details.items()
+                if key not in {"video_decode_seconds", "mp4_export_seconds"}
+            }
         else:
             frames = measure("video_decode", lambda: self._decode_video(video_latents))
             audio = measure("audio_decode", lambda: self._decode_audio(audio_latents)) if self.rank == 0 else None
@@ -319,7 +327,10 @@ class ResidentH3Pipeline:
                 self._export(self.export_mode, frames, audio, output)
                 details = {"export_seconds": time.perf_counter() - measure_export}
         dist.barrier(device_ids=[self.device.index])
-        return {"duration_seconds": duration, "wall_seconds": time.perf_counter() - started, "phases": phases}
+        result = {"duration_seconds": duration, "wall_seconds": time.perf_counter() - started, "phases": phases}
+        if stream_details is not None and self.rank == 0:
+            result["stream"] = stream_details
+        return result
 
 
 def main() -> None:
