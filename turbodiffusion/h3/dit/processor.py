@@ -48,6 +48,12 @@ class H3DiTProcessor:
         self.use_async_comm = bool(dit_cfg.get("use_async_comm", True))
         self.use_packed_comm = bool(dit_cfg.get("use_packed_comm", False))
         self._packed_comm_stack = ExitStack()
+        # Reference BW1000 resident path fuses the non-attention work around
+        # each block. Keep these opt-in so the generic CUDA path is unchanged.
+        self.use_fused_rope = bool(dit_cfg.get("use_fused_rope", False))
+        self.use_fused_swiglu = bool(dit_cfg.get("use_fused_swiglu", bool(self.channel_mlp_path)))
+        self.use_fused_adaln = bool(dit_cfg.get("use_fused_adaln", False))
+        self._fusion_stack = ExitStack()
         self.attn_backend = dit_cfg.get("attn_backend", "sparge_attn")
         self.sparge_attn_topk = float(dit_cfg.get("sparge_attn_topk", 0.5))
         # "auto" → text+audio prefix as dense sinks (H3 pack is [text|audio|video|pad])
@@ -96,7 +102,9 @@ class H3DiTProcessor:
             print(
                 f"[dit] attn={self.attn_backend}{extra} ulysses={self.ulysses_degree} "
                 f"offload={self.use_offload} interlace={self.offload_interlace} "
-                f"packed_comm={self.use_packed_comm} bake_adaln={self.bake_adaln}"
+                f"packed_comm={self.use_packed_comm} bake_adaln={self.bake_adaln} "
+                f"fused_rope={self.use_fused_rope} fused_swiglu={self.use_fused_swiglu} "
+                f"fused_adaln={self.use_fused_adaln}"
             )
             if self.dbcache_cfg.enabled:
                 print(
@@ -183,6 +191,10 @@ class H3DiTProcessor:
 
         self.model.eval()
 
+        # Install reference resident-path fusions after all model modules exist.
+        # The patches are process-local and are also seen by offloader buffers.
+        self._install_dit_fusions()
+
         # Always keep embed / time / refiner / final on GPU
         for name in (
             "video_patch_proj",
@@ -229,6 +241,59 @@ class H3DiTProcessor:
         if self.dbcache_cfg.enabled:
             self.dbcache_cfg.validate(arch.num_layers)
             self.dbcache = DBCacheState(cfg=self.dbcache_cfg, num_layers=arch.num_layers)
+
+    def _install_dit_fusions(self) -> None:
+        """Install optional BW1000 resident fusions with safe shape fallbacks."""
+        from turbodiffusion.h3.dit import model as dit_model
+        from unittest.mock import patch
+
+        installed = []
+        if self.use_fused_rope:
+            from turbodiffusion.h3.dit.rope_fusion import qk_with_rope
+
+            original = dit_model.MiniMaxH3Attention._normalize_qk
+
+            def normalize_qk(attn, q, k, cos, sin, use_rope):
+                return qk_with_rope(
+                    attn,
+                    lambda qq, kk, cc, ss, rr: original(attn, qq, kk, cc, ss, rr),
+                    q, k, cos, sin, use_rope,
+                )
+
+            self._fusion_stack.enter_context(
+                patch.object(dit_model.MiniMaxH3Attention, "_normalize_qk", normalize_qk)
+            )
+            installed.append("rope")
+
+        if self.use_fused_swiglu:
+            from turbodiffusion.h3.dit.channel_int8 import ChannelInt8Linear
+            from turbodiffusion.h3.dit.swiglu_fusion import fused_mlp
+
+            original = dit_model.MiniMaxH3MLP.forward
+
+            def mlp_forward(mlp, x):
+                if (isinstance(mlp.fc1, ChannelInt8Linear) and
+                        isinstance(mlp.fc2, ChannelInt8Linear) and
+                        x.is_cuda and x.dtype == torch.bfloat16):
+                    return fused_mlp(mlp, x)
+                return original(mlp, x)
+
+            self._fusion_stack.enter_context(
+                patch.object(dit_model.MiniMaxH3MLP, "forward", mlp_forward)
+            )
+            installed.append("swiglu")
+
+        if self.use_fused_adaln:
+            from turbodiffusion.h3.dit.adaln_fusion import install_adaln
+            install_adaln(
+                self._fusion_stack,
+                lambda _name, _original, fused: fused(),
+            )
+            installed.append("adaln")
+
+        state = get_parallel_state()
+        if installed and state.rank == 0:
+            print(f"[dit] installed resident fusions: {','.join(installed)}", flush=True)
 
     def _load_adaln_bake(self, *, rank: int) -> None:
         """Install a pre-baked modulation table and drop the AdaLN modules."""
@@ -354,6 +419,8 @@ class H3DiTProcessor:
         """
         if self.model is None and self.offloader is None:
             return
+        self._fusion_stack.close()
+        self._packed_comm_stack.close()
         if self.offloader is not None:
             self.offloader.release()
         self.offloader = None
