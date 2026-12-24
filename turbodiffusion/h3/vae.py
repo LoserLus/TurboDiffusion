@@ -88,6 +88,7 @@ class H3VAEProcessor:
         self.cfg = cfg["vae"]
         self.video_precision = self.cfg.get("video_decoder_precision", "w8a8")
         self.video_channel_ops = tuple(self.cfg.get("video_channel_ops", ("rms", "silu")))
+        self.video_fused_rope = bool(self.cfg.get("video_fused_rope", False))
         self._video_ops_stack = ExitStack()
         if self.video_precision not in ("w8a8", "channel", "bf16"):
             raise ValueError("vae.video_decoder_precision must be w8a8, channel, or bf16")
@@ -202,6 +203,14 @@ class H3VAEProcessor:
                 )
         elif self.rank == 0:
             print("[vae] BF16 video decoder", flush=True)
+        if self.video_fused_rope:
+            from turbodiffusion.h3.vae_rope_fusion import install_vae_rope
+            install_vae_rope(
+                video, self._video_ops_stack,
+                lambda _name, _original, fused: fused(),
+            )
+            if self.rank == 0:
+                print("[vae] installed fused BF16 RoPE", flush=True)
         self._configure_tiles(video.model, video_latents.shape[-2] * 16,
                               video_latents.shape[-1] * 16, decode=True)
         z = normalize_latents(video_latents.to(self.device, torch.bfloat16),
