@@ -255,12 +255,12 @@ class H3DiTProcessor:
         if self.use_fused_rope:
             from turbodiffusion.h3.dit.rope_fusion import qk_with_rope
 
-            original = dit_model.MiniMaxH3Attention._normalize_qk
+            rope_original = dit_model.MiniMaxH3Attention._normalize_qk
 
             def normalize_qk(attn, q, k, cos, sin, use_rope):
                 return qk_with_rope(
                     attn,
-                    lambda qq, kk, cc, ss, rr: original(attn, qq, kk, cc, ss, rr),
+                    lambda qq, kk, cc, ss, rr: rope_original(attn, qq, kk, cc, ss, rr),
                     q, k, cos, sin, use_rope,
                 )
 
@@ -273,14 +273,14 @@ class H3DiTProcessor:
             from turbodiffusion.h3.dit.channel_int8 import ChannelInt8Linear
             from turbodiffusion.h3.dit.swiglu_fusion import fused_mlp
 
-            original = dit_model.MiniMaxH3MLP.forward
+            mlp_original = dit_model.MiniMaxH3MLP.forward
 
             def mlp_forward(mlp, x):
                 if (isinstance(mlp.fc1, ChannelInt8Linear) and
                         isinstance(mlp.fc2, ChannelInt8Linear) and
                         x.is_cuda and x.dtype == torch.bfloat16):
                     return fused_mlp(mlp, x)
-                return original(mlp, x)
+                return mlp_original(mlp, x)
 
             self._fusion_stack.enter_context(
                 patch.object(dit_model.MiniMaxH3MLP, "forward", mlp_forward)
