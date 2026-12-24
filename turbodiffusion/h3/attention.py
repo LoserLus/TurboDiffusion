@@ -51,6 +51,13 @@ def attention_fn(
     """Accept [batch, sequence, heads, dim] and preserve that layout."""
     if q.ndim != 4:
         raise ValueError(f"expected [B,S,H,D], got {tuple(q.shape)}")
+    if backend == "sparge_attn":
+        try:
+            from spas_sage_attn import block_sparse_sage2_attn_cuda  # noqa: F401
+        except ImportError as exc:
+            raise ImportError(
+                "Install public thu-ml/SpargeAttn (spas_sage_attn); see docs/h3_i2va.md"
+            ) from exc
     q, k, v = (x.transpose(1, 2).contiguous() for x in (q, k, v))
     if backend in ("sparge_attn", "sparge_attn_int8_fp16", "sparge_attn_int8_pv", "bw_sparse_hip"):
         topk = float(sparge_attn_topk)

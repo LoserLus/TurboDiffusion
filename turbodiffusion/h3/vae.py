@@ -203,7 +203,7 @@ class H3VAEProcessor:
                 )
         elif self.rank == 0:
             print("[vae] BF16 video decoder", flush=True)
-        if self.video_fused_rope:
+        if getattr(self, "video_fused_rope", False):
             from turbodiffusion.h3.vae_rope_fusion import install_vae_rope
             install_vae_rope(
                 video, self._video_ops_stack,
