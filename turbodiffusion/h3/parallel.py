@@ -362,7 +362,13 @@ def ulysses_post_attn(x: torch.Tensor) -> torch.Tensor:
     sp_rank = dist.get_rank(group)
     t, h_local, d = x.shape
     if t % sp != 0:
-        raise ValueError(f"seq_len {t} not divisible by ulysses {sp}")
+        # Sparse attention may trim the packed sequence to its logical length
+        # before the reverse all-to-all. Restore only communication padding here;
+        # the caller's local shard length is already represented by the original
+        # block input, so the zero rows are discarded by the reshape boundary.
+        padded = (t + sp - 1) // sp * sp
+        x = torch.cat((x, x.new_zeros((padded - t, h_local, d))), dim=0)
+        t = padded
     t_local = t // sp
 
     if os.environ.get("H3_USE_NCCL_A2A", "1") != "0":
