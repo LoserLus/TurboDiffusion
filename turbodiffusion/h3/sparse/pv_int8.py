@@ -8,10 +8,10 @@ import torch
 import triton
 import triton.language as tl
 
-from mixed.bw_sparse_attn import _prepare_q_kv, stationary_repair_values
-from mixed.bw_sparse_hip import _Shape
-from mixed.bw_sparse_int import _fp16_stationary_entry_points
-from mixed.explicit import _plan
+from turbodiffusion.h3.sparse.bw_sparse_attn import _prepare_q_kv, stationary_repair_values
+from turbodiffusion.h3.sparse.bw_sparse_hip import _Shape
+from turbodiffusion.h3.sparse.bw_sparse_int import _fp16_stationary_entry_points
+from turbodiffusion.h3.sparse.explicit import _plan
 
 
 @triton.jit
