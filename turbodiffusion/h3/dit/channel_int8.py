@@ -178,3 +178,36 @@ def install_channel_mlp(model, path: Path | str, device, *, rank=0, backend="lig
     """Prepare and load channel-scaled MLP weights in one call."""
     wrap_channel_mlp(model, backend=backend, chunk=chunk)
     return load_channel_mlp(model, path, device=device, rank=rank, backend=backend, chunk=chunk)
+
+QO_FORMAT = "turboh3_dit_attn_channel_w8a8"
+
+
+def load_channel_qo(model, path: Path | str, *, device, rank: int = 0, backend: str = "lightop", chunk: int = 0):
+    """Replace attention qkv/out projections with per-output-channel INT8 weights."""
+    path = Path(path)
+    count = 0
+    with safe_open(str(path), framework="pt", device="cpu") as reader:
+        metadata = reader.metadata() or {}
+        if metadata.get("format") != QO_FORMAT:
+            raise ValueError(f"expected {QO_FORMAT} checkpoint: {path}")
+        for index, block in enumerate(model.blocks):
+            for name in ("qkv_proj", "out_proj"):
+                key = f"blocks.{index}.attn.{name}"
+                old = getattr(block.attn, name)
+                weight = reader.get_tensor(key + ".weight")
+                scale = reader.get_tensor(key + ".weight_scale")
+                out_features, in_features = old.int8_weight.shape
+                if weight.shape != (out_features, in_features) or scale.shape != (out_features, 1):
+                    raise ValueError(f"incompatible channel QKV/O shape for {key}")
+                layer = ChannelInt8Linear(
+                    weight.to(device=device), scale.to(device=device),
+                    backend=backend, chunk=chunk,
+                ).eval()
+                layer.in_features = in_features
+                layer.out_features = out_features
+                layer.bias = None
+                setattr(block.attn, name, layer)
+                count += 1
+    if rank == 0:
+        print(f"[dit] loaded channel INT8 QKV/O projections={count} backend={backend}", flush=True)
+    return count

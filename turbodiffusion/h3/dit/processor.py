@@ -35,6 +35,9 @@ class H3DiTProcessor:
         self.channel_mlp_path = (
             Path(dit_cfg["channel_mlp_path"]) if dit_cfg.get("channel_mlp_path") else None
         )
+        self.channel_qo_path = (
+            Path(dit_cfg["channel_qo_path"]) if dit_cfg.get("channel_qo_path") else None
+        )
         self.channel_mlp_backend = dit_cfg.get("channel_mlp_backend", "lightop")
         self.channel_mlp_chunk = int(dit_cfg.get("channel_mlp_chunk", 0))
         if self.channel_mlp_path and not self.turbo_int8_path:
@@ -148,6 +151,12 @@ class H3DiTProcessor:
                 from turbodiffusion.h3.dit.channel_int8 import load_channel_mlp
                 load_channel_mlp(
                     self.model, self.channel_mlp_path, device=self.device, rank=state.rank,
+                    backend=self.channel_mlp_backend, chunk=self.channel_mlp_chunk,
+                )
+            if self.channel_qo_path is not None:
+                from turbodiffusion.h3.dit.channel_int8 import load_channel_qo
+                load_channel_qo(
+                    self.model, self.channel_qo_path, device=self.device, rank=state.rank,
                     backend=self.channel_mlp_backend, chunk=self.channel_mlp_chunk,
                 )
             if state.rank == 0:
