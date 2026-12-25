@@ -213,6 +213,12 @@ class H3VAEProcessor:
                 print("[vae] installed fused BF16 RoPE", flush=True)
         self._configure_tiles(video.model, video_latents.shape[-2] * 16,
                               video_latents.shape[-1] * 16, decode=True)
+        if (os.environ.get("RESIDENT_REQUEST_FAST", "1") == "0"
+                and os.environ.get("H3_VAE_TILE_PAIR", "1") != "0"):
+            from turbodiffusion.h3.vae_tiles import install_vae_tile_pairing
+            counters = install_vae_tile_pairing(video, self._video_ops_stack)
+            if counters is not None and self.rank == 0:
+                print("[vae] installed paired tile decode", flush=True)
         z = normalize_latents(video_latents.to(self.device, torch.bfloat16),
                               self.video_mean, self.video_std, inverse=True)
         return video, z
