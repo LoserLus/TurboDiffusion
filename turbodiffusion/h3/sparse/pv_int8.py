@@ -202,6 +202,15 @@ def prepare_paired(q, k, v, mask):
     )
 
 
+def forward_to_nhd(q, k, v, mask, *, library=None, repair_library=None):
+    """Run INT8 PV on HND inputs and return the contiguous NHD kernel output."""
+    if not supports(q, k, v, 128 ** -0.5):
+        raise ValueError("BW1000 INT8 PV expects gfx936 BF16 [1,H,N,128] tensors")
+    inputs, packed, repair = prepare_paired(q, k, v, mask)
+    return run_int8(*inputs, packed, repair, library=library,
+                    repair_library=repair_library or _default_repair_library())
+
+
 def forward(q, k, v, mask, *, library=None, repair_library=None):
     if not supports(q, k, v, 128 ** -0.5):
         raise ValueError("BW1000 INT8 PV expects gfx936 BF16 [1,H,N,128] tensors")

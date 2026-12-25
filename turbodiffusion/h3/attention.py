@@ -108,7 +108,9 @@ def attention_fn(
                 from turbodiffusion.h3.sparse import pv_int8
                 if not pv_int8.supports(q, k, v, scale):
                     raise ValueError("sparge_attn_int8_pv requires gfx936 BF16 HND tensors")
-                out = pv_int8.forward(q, k, v, mask)
+                # The INT8 PV kernel writes contiguous NHD directly; skip the
+                # two transpose/copy passes the generic return would add.
+                return pv_int8.forward_to_nhd(q, k, v, mask)
             else:
                 try:
                     from spas_sage_attn import block_sparse_sage2_attn_cuda
