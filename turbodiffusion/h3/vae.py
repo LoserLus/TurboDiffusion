@@ -111,8 +111,11 @@ class H3VAEProcessor:
             tp_size=1, tp_rank=0,
         )
 
-    def _configure_tiles(self, model, height, width, *, decode):
-        model.tile_size = int(self.cfg.get("tile_size", 256))
+    def _configure_tiles(self, model, height, width, *, decode, encoder_tile_size=None):
+        tile_size = self.cfg.get("tile_size", 256)
+        if not decode and encoder_tile_size is not None:
+            tile_size = encoder_tile_size
+        model.tile_size = int(tile_size)
         model.tile_overlap_min = int(self.cfg.get("tile_overlap_min", 64))
         if hasattr(model, "decoder_tile_size"):
             model.decoder_tile_size = model.tile_size

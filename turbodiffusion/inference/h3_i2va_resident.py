@@ -144,7 +144,11 @@ class ResidentH3Pipeline:
 
         self.vae = h3_vae.H3VAEProcessor(cfg)
         self.image_encoder = self.vae._load_encoder()
-        self.vae._configure_tiles(self.image_encoder, self.height, self.width, decode=False)
+        # The SP8 reference encodes the first frame at 256 before switching to 320 for decode.
+        self.vae._configure_tiles(
+            self.image_encoder, self.height, self.width, decode=False,
+            encoder_tile_size=256 if self.request_fast else None,
+        )
 
         # Load the video decoder once.  The latent temporal length is request
         # dependent, but decoder weights and spatial tile configuration are not.

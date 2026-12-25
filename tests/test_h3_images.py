@@ -20,6 +20,24 @@ class H3ImageTest(unittest.TestCase):
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)
 
+    def test_first_frame_tile_override_preserves_decoder_and_legacy_tiles(self):
+        vae = H3VAEProcessor.__new__(H3VAEProcessor)
+        vae.cfg = {"tile_size": 320, "tile_overlap_min": 64}
+        vae.world = 8
+        encoder = Mock()
+        encoder.split_tiles.side_effect = lambda n, decode: (range(n // encoder.tile_size),)
+        vae._configure_tiles(encoder, 768, 1344, decode=False, encoder_tile_size=256)
+        self.assertEqual(encoder.tile_size, 256)
+        self.assertTrue(encoder.parallel_tiling)
+        decoder = Mock()
+        decoder.split_tiles.return_value = (range(4),)
+        vae._configure_tiles(decoder, 768, 1344, decode=True)
+        self.assertEqual(decoder.decoder_tile_size, 320)
+        self.assertEqual(decoder.decoder_tile_overlap_min, 64)
+        self.assertEqual(vae.cfg["tile_size"], 320)
+        vae._configure_tiles(encoder, 768, 1344, decode=False)
+        self.assertEqual(encoder.tile_size, 320)
+
     def image(self, orientation):
         path = self.root / f"orientation_{orientation}.jpg"
         pixels = np.arange(18, dtype=np.uint8).reshape(2, 3, 3) * 10
