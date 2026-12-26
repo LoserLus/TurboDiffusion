@@ -7,10 +7,11 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from threading import get_ident
 from time import perf_counter
-from types import FunctionType
 from unittest.mock import patch
 
 import torch
+
+from turbodiffusion.h3.dit.legacy_noise import legacy_bf16_normal
 
 
 def _spec(pack, arch, duration, hw, seed, dtype):
@@ -25,8 +26,11 @@ def _generate(spec):
     start = perf_counter()
     seed, dtype, video, audio = spec
     rng = torch.Generator(device="cpu").manual_seed(seed)
-    tensors = [torch.randn(*shape, device="cpu", dtype=dtype, generator=rng)
-               for shape in (video, audio)]
+    if dtype == torch.bfloat16:
+        tensors = [legacy_bf16_normal(shape, rng) for shape in (video, audio)]
+    else:
+        tensors = [torch.randn(*shape, device="cpu", dtype=dtype, generator=rng)
+                   for shape in (video, audio)]
     return tensors, start, perf_counter()
 
 
@@ -46,7 +50,10 @@ class _NoiseDraws:
                 generator.device.type != "cpu"):
             raise RuntimeError("H3 pack draw signature changed")
         if self.verify:
-            expected = torch.randn(*shape, generator=generator, dtype=dtype)
+            if dtype == torch.bfloat16:
+                expected = legacy_bf16_normal(shape, generator)
+            else:
+                expected = torch.randn(*shape, generator=generator, dtype=dtype)
             if not torch.equal(value.view(torch.uint8), expected.view(torch.uint8)):
                 raise RuntimeError(f"Noise mismatch at seed={self.seed}, shape={shape}")
         return value
@@ -103,11 +110,16 @@ def prefetch_noise(pipeline, *, enabled=True, verify=False):
         # Reuse the pinned pack implementation including its device copies,
         # position IDs and masks. Only its two local randn calls are supplied.
         draws = _NoiseDraws(tensors, spec[0], verify)
-        fn = original_pack
-        private = FunctionType(fn.__code__, dict(fn.__globals__, torch=draws),
-                               fn.__name__, fn.__defaults__, fn.__closure__)
-        private.__kwdefaults__ = fn.__kwdefaults__
-        result = private(**kwargs)
+        original_draw = pack._pack_noise
+
+        def draw(shape, generator, dtype):
+            return draws.randn(*shape, generator=generator, dtype=dtype)
+
+        pack._pack_noise = draw
+        try:
+            result = original_pack(**kwargs)
+        finally:
+            pack._pack_noise = original_draw
         if tensors:
             raise RuntimeError("H3 pack did not consume both noise tensors")
         stats.update(used=True, verified=verify)

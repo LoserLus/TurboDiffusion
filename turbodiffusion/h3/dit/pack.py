@@ -201,6 +201,20 @@ def _align_up(n: int, align: int) -> int:
     return ((n + align - 1) // align) * align
 
 
+def _pack_noise(shape, generator, dtype):
+    """Draw one packed noise tensor from the seeded CPU generator.
+
+    ``prefetch_noise`` patches this function to supply the overlapped draws.
+    For bfloat16 we reproduce the torch 2.11 distribution used by the delivery
+    baseline (see ``legacy_noise.py``); torch 2.13 changed CPU bf16 randn.
+    """
+    if dtype == torch.bfloat16:
+        from turbodiffusion.h3.dit.legacy_noise import legacy_bf16_normal
+
+        return legacy_bf16_normal(shape, generator)
+    return torch.randn(*shape, generator=generator, dtype=dtype)
+
+
 
 
 def build_i2va_packed(
@@ -244,10 +258,8 @@ def build_i2va_packed(
     g = torch.Generator(device="cpu")
     g.manual_seed(seed)
 
-    video = torch.randn(1, arch.latents_dim, lt, lh, lw, generator=g, dtype=dtype).to(device)
-    audio = torch.randn(_AUDIO_CHANNELS, audio_t, arch.audio_latents_dim, generator=g, dtype=dtype).to(
-        device
-    )
+    video = _pack_noise((1, arch.latents_dim, lt, lh, lw), g, dtype).to(device)
+    audio = _pack_noise((_AUDIO_CHANNELS, audio_t, arch.audio_latents_dim), g, dtype).to(device)
 
     text = prompt_embeds.to(device=device, dtype=dtype)
     if text.dim() == 3:
