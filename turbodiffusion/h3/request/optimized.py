@@ -103,9 +103,12 @@ def optimized_request(p, d, out):
         if not (dispatch_ok
                 and not m['fallback'] and m['windows'] == m['single_windows' if i == 0 else 'paired_windows'] == 7 * d // 5):
             raise RuntimeError(f'Unexpected SP8 dispatch on rank {i}: {x}')
-        r['precision'] = ('INT8 QK + BF16 PV (gfx936 SpargeAttn), BF16 output, channel W8A8 QKV/O, MLP and video VAE'
-                          if dtk_spargeattn else
-                          'INT8 QK + INT8 PV, BF16 output, channel W8A8 QKV/O, MLP and video VAE')
+        if dtk_spargeattn:
+            sparse_precision = os.environ.get('H3_SPARGEATTN_PRECISION', 'int8_bf16')
+            r['precision'] = (f'INT8 QK + {"INT8" if sparse_precision == "int8" else "BF16"} PV '
+                              '(gfx936 SpargeAttn), BF16 output, channel W8A8 QKV/O, MLP and video VAE')
+        else:
+            r['precision'] = 'INT8 QK + INT8 PV, BF16 output, channel W8A8 QKV/O, MLP and video VAE'
         r['optimized'] = x
     if p.rank == 0 and (len(reports) != 1 or enc['ffmpeg_processes'] != expected_encoders or
                         bool(enc.get('async_rgb', {}).get('used')) != cfg['async_rgb']):

@@ -74,6 +74,57 @@ def _quantize_qk_triton(x: torch.Tensor, block: int, center: torch.Tensor | None
     return out, scale
 
 
+@triton.jit
+def _pack_v_int8_kernel(V, Out, Scale, L, D: tl.constexpr, BLOCK: tl.constexpr):
+    pid = tl.program_id(0)
+    nb = tl.cdiv(L, BLOCK)
+    bh = pid // nb
+    block = pid % nb
+    tokens = block * BLOCK + tl.arange(0, BLOCK)
+    valid = tokens < L
+    for channel0 in tl.static_range(0, D, 16):
+        channels = channel0 + tl.arange(0, 16)
+        values = tl.load(
+            V + (bh * L + tokens[None, :]) * D + channels[:, None],
+            mask=valid[None, :], other=0.0,
+        ).to(tl.float32)
+        peak = tl.max(tl.abs(values), axis=1)
+        scale = peak * (1.0 / 127.0) + 1e-7
+        scaled = values / scale[:, None]
+        quantized = tl.where(
+            scaled >= 0, tl.floor(scaled + 0.5), -tl.floor(-scaled + 0.5),
+        )
+        quantized = tl.maximum(-127.0, tl.minimum(127.0, quantized)).to(tl.int8)
+        offsets = bh * nb * D * BLOCK + block * D * BLOCK + channels[:, None] * BLOCK + tl.arange(0, BLOCK)[None, :]
+        tl.store(Out + offsets, quantized)
+        tl.store(Scale + bh * nb * D + block * D + channels, scale)
+
+
+def _quantize_v_triton(v: torch.Tensor, block: int = 64):
+    batch, heads, length, dim = v.shape
+    blocks = (length + block - 1) // block
+    v = v.contiguous()
+    packed = torch.empty((batch, heads, blocks, dim, block), dtype=torch.int8, device=v.device)
+    scale = torch.empty((batch, heads, blocks, dim), dtype=torch.float32, device=v.device)
+    _pack_v_int8_kernel[(batch * heads * blocks,)](
+        v, packed, scale, length, D=dim, BLOCK=block, num_warps=4,
+    )
+    return packed, scale
+
+
+def _quantize_v(v: torch.Tensor, block: int = 64):
+    batch, heads, length, dim = v.shape
+    blocks = (length + block - 1) // block
+    padded = blocks * block
+    values = v.float()
+    if padded != length:
+        values = torch.nn.functional.pad(values, (0, 0, 0, padded - length))
+    tiles = values.view(batch, heads, blocks, block, dim).transpose(-1, -2)
+    scale = tiles.abs().amax(dim=-1) * (1.0 / 127.0) + 1e-7
+    quantized = torch.round(tiles / scale[..., None]).clamp_(-127, 127).to(torch.int8)
+    return quantized.contiguous(), scale.contiguous()
+
+
 def _qattn_candidates() -> list[Path]:
     candidates = []
     override = os.environ.get("SPARGEATTN_QATTN_SO")
@@ -156,10 +207,14 @@ def _mask_to_lut(mask: torch.Tensor):
 
 
 @torch.compiler.disable
-def forward(q, k, v, mask, *, scale=None, pvthreshd=50.0, smooth_k=True):
+def forward(q, k, v, mask, *, scale=None, pvthreshd=50.0, smooth_k=True, precision=None):
     """Apply the explicit H3 block mask on HND BF16 tensors; return HND output."""
     if not supports(q, k, v, scale):
         raise ValueError("spargeattn_gfx936 requires gfx936 BF16 HND tensors with head_dim 128")
+    if precision is None:
+        precision = os.environ.get("H3_SPARGEATTN_PRECISION", "int8_bf16")
+    if precision not in ("int8_bf16", "int8"):
+        raise ValueError(f"unsupported spargeattn precision: {precision!r}")
     batch, heads, length, dim = q.shape
     kv_heads = k.shape[1]
     key_length = k.shape[-2]
@@ -181,8 +236,18 @@ def forward(q, k, v, mask, *, scale=None, pvthreshd=50.0, smooth_k=True):
     lut, counts = _mask_to_lut(mask)
     output = torch.empty_like(q, memory_format=torch.contiguous_format)
     threshold = torch.full((heads,), float(pvthreshd), dtype=torch.float32, device=q.device)
-    _qattn().qk_int8_sv_b16_accum_f32_block_sparse_attn_inst_buf_fuse_v_scale_with_pv_threshold(
-        q_int8, k_int8, v.contiguous(), output, lut, counts, threshold,
-        q_scale, k_scale, False, scale,
-    )
+    if precision == "int8":
+        if v.is_cuda:
+            v_int8, v_scale = _quantize_v_triton(v)
+        else:
+            v_int8, v_scale = _quantize_v(v)
+        _qattn().qk_int8_sv_int8_accum_f32_block_sparse_attn_inst_buf_fuse_v_scale_with_pv_threshold(
+            q_int8, k_int8, v_int8, output, lut, counts, threshold,
+            q_scale, k_scale, v_scale, False, scale,
+        )
+    else:
+        _qattn().qk_int8_sv_b16_accum_f32_block_sparse_attn_inst_buf_fuse_v_scale_with_pv_threshold(
+            q_int8, k_int8, v.contiguous(), output, lut, counts, threshold,
+            q_scale, k_scale, False, scale,
+        )
     return output

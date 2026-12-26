@@ -210,3 +210,39 @@
 2. 评估是否把上游仓库作为容器镜像依赖正式安装，而非按路径加载 `_qattn*.so`；新容器需重新构建扩展。
 3. 可选扩展：支持上游 `int8`（INT8 PV）precision 模式、varlen 路径以及把新后端加入 SP8 数值回归脚本。
 4. 针对已知 10 s ghosting/精度问题，可基于本分支与 `feature/bw1000-gfx936-humming-das` 做逐层/逐算子对比。
+
+
+## 8. 双 precision 性能测试记录（2026-12-26）
+
+在 `feature/bw1000-gfx936-spargeattn` 上新增 `int8`（INT8 QK + INT8 PV）支持：
+`turbodiffusion/h3/sparse/dtk_spargeattn.py` 通过 `H3_SPARGEATTN_PRECISION`
+选择 `int8_bf16`（默认）或 `int8`，后者用 Triton 将 V 按 64-token 块打包为
+`[B,Hkv,kv_blocks,D,64]` INT8 并调用上游
+`qk_int8_sv_int8_accum_f32_block_sparse_attn_inst_buf_fuse_v_scale_with_pv_threshold`。
+`optimized.py` 的结果 `precision` 字段同步反映该环境变量。
+
+### 单卡算子（H=7，L=38784，H3 mask，含量化/LUT 准备）
+
+| Precision | forward 耗时 | vs mask FP32 参考 relative L2（L=1024） |
+|---|---:|---:|
+| `int8_bf16` | 9.13 ms | 0.0133 |
+| `int8` | 13.23 ms（V 打包约 0.29 ms） | 0.0184 |
+
+### 8 卡端到端（5/10/15 s，1 warmup + 3 正式请求中位数）
+
+环境：`RESIDENT_EXPORT_MODE=stream H3_PORT_ENABLE=1 RESIDENT_ATTN_BACKEND=spargeattn_gfx936`。
+
+| 版本 / 精度 | 5 s wall / DiT | 10 s wall / DiT | 15 s wall / DiT |
+|---|---:|---:|---:|
+| humming-das 基线（旧 INT8 QK+INT8 PV） | 5.765 / 3.685 s | 12.492 / 9.626 s | 21.973 / 18.167 s |
+| spargeattn `int8_bf16` | 5.784 / 3.712 s | 12.376 / 9.531 s | 22.992 / 19.282 s |
+| spargeattn `int8` | 7.958 / 5.889 s | 19.940 / 17.110 s | 38.104 / 34.397 s |
+
+结果目录：
+- `/workspace/test-output/spargeattn-int8bf16-perf-1226`
+- `/workspace/test-output/spargeattn-int8pv-perf-1226`
+
+结论与后续优化方向：
+- `int8_bf16` 在 5/10 s 与基线持平（10 s 略快），15 s DiT 慢约 1.1 s（+6%）；`int8` 明显更慢（DiT +60%~+89%），当前 explicit-mask 适配不建议默认使用 `int8`。
+- `int8` 慢的原因：当前显式 mask 适配使用上游低层 standalone int8 内核（非 `smooth_v` 融合路径），V 还需额外 Triton 量化打包；后续可在 `spargeattn` 侧补充 gfx936 的显式 LUT block-sparse 入口，复用其 fused stage1 prep / `smooth_v` 路径，或让新后端接入请求路径的 Combine 融合 pooling。
+- 15 s 下 `int8_bf16` 相对旧后端的约 1.1 s 差距仍需在优化后复测确认。

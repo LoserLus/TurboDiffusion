@@ -157,11 +157,13 @@ RESIDENT_ATTN_BACKEND=spargeattn_gfx936 H3_PORT_ENABLE=1 \
 
 The backend keeps H3's pooled top-k plus prefix/suffix sink mask, quantizes
 Q/K to per-block INT8 (smooth K) with a Triton kernel, and runs the upstream
-gfx936 INT8-QK/BF16-PV block-sparse kernel. Set `SPARGEATTN_QATTN_SO` only when
-the extension lives outside the default checkout path. Short sequences
-(<128 tokens) still fall back to SDPA. The existing
-`sparge_attn_int8_fp16` backend and all humming-das optimizations remain
-unchanged.
+gfx936 block-sparse kernel. `H3_SPARGEATTN_PRECISION` selects `int8_bf16`
+(default: INT8 QK + BF16 PV) or `int8` (INT8 QK + INT8 PV; the explicit-mask
+adapter uses the standalone int8 kernel and is currently slower). Set
+`SPARGEATTN_QATTN_SO` only when the extension lives outside the default
+checkout path. Short sequences (<128 tokens) still fall back to SDPA. The
+existing `sparge_attn_int8_fp16` backend and all humming-das optimizations
+remain unchanged.
 
 ### NCCL on RTX 5090
 
