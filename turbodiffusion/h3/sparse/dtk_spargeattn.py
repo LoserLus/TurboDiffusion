@@ -125,6 +125,18 @@ def _quantize_v(v: torch.Tensor, block: int = 64):
     return quantized.contiguous(), scale.contiguous()
 
 
+_THRESHOLDS: dict[tuple, torch.Tensor] = {}
+
+
+def _threshold(device, value: float, heads: int) -> torch.Tensor:
+    key = (device, value, heads)
+    cached = _THRESHOLDS.get(key)
+    if cached is None:
+        cached = torch.full((heads,), value, dtype=torch.float32, device=device)
+        _THRESHOLDS[key] = cached
+    return cached
+
+
 def _qattn_candidates() -> list[Path]:
     candidates = []
     override = os.environ.get("SPARGEATTN_QATTN_SO")
@@ -188,6 +200,47 @@ def _quantize_qk(x: torch.Tensor, block: int, center: torch.Tensor | None = None
     return quantized, scale.contiguous()
 
 
+@triton.jit
+def _scatter_selected(Mask, Out, Counts, NK: tl.constexpr, BLOCK: tl.constexpr):
+    row = tl.program_id(0)
+    rank = 0
+    for start in tl.static_range(0, NK, BLOCK):
+        cols = start + tl.arange(0, BLOCK)
+        sel = tl.load(Mask + row * NK + cols, cols < NK, other=0) != 0
+        pos = tl.cumsum(sel.to(tl.int32), 0)
+        slot = rank + tl.maximum(pos - 1, 0)
+        tl.store(Out + row * NK + slot, cols, sel & (cols < NK))
+        rank += tl.sum(sel.to(tl.int32), 0)
+    tl.store(Counts + row, rank)
+
+
+@triton.jit
+def _delta_lut(Cols, Lut, Counts, NK: tl.constexpr, BLOCK: tl.constexpr):
+    row = tl.program_id(0)
+    count = tl.load(Counts + row)
+    for start in tl.static_range(0, NK, BLOCK):
+        cols = start + tl.arange(0, BLOCK)
+        cur = tl.load(Cols + row * NK + cols, cols < NK, other=0)
+        prev = tl.load(Cols + row * NK + cols - 1, (cols > 0) & (cols < count), other=0)
+        delta = tl.where(cols < count, cur - prev, 0).to(tl.int32)
+        tl.store(Lut + row * NK + cols, delta, cols < NK)
+
+
+def _mask_to_lut_fast(mask: torch.Tensor):
+    if mask.ndim != 4 or not mask.is_cuda:
+        return _mask_to_lut(mask)
+    selected = mask.contiguous()
+    batch, heads, query_blocks, kv_blocks = selected.shape
+    rows = batch * heads * query_blocks
+    cols_buf = torch.empty(selected.shape, dtype=torch.int32, device=selected.device)
+    lut = torch.empty(selected.shape, dtype=torch.int32, device=selected.device)
+    counts = torch.empty(selected.shape[:-1], dtype=torch.int32, device=selected.device)
+    block = min(triton.next_power_of_2(kv_blocks), 2048)
+    _scatter_selected[(rows,)](selected, cols_buf, counts, kv_blocks, block, num_warps=4)
+    _delta_lut[(rows,)](cols_buf, lut, counts, kv_blocks, block, num_warps=4)
+    return lut, counts
+
+
 def _mask_to_lut(mask: torch.Tensor):
     """Pack an explicit block mask into the DTK delta-encoded LUT and counts."""
     if mask.ndim != 4:
@@ -225,6 +278,15 @@ def forward(q, k, v, mask, *, scale=None, pvthreshd=50.0, smooth_k=True, precisi
             f"mask must be on {q.device} with shape {(batch, heads, query_blocks, kv_blocks)}"
         )
     scale = float(dim ** -0.5 if scale is None else scale)
+    lut, counts = _mask_to_lut_fast(mask)
+    output = torch.empty_like(q, memory_format=torch.contiguous_format)
+    threshold = _threshold(q.device, float(pvthreshd), heads)
+    qattn = _qattn()
+    fast_name = ("spas_sage2_int8_block_sparse_gfx936" if precision == "int8"
+                 else "spas_sage2_int8_bf16_block_sparse_gfx936")
+    if hasattr(qattn, fast_name):
+        getattr(qattn, fast_name)(q, k, v.contiguous(), output, lut, counts, threshold, scale)
+        return output
 
     center = k.float().mean(dim=-2, keepdim=True) if smooth_k else None
     if q.is_cuda:
@@ -233,9 +295,6 @@ def forward(q, k, v, mask, *, scale=None, pvthreshd=50.0, smooth_k=True, precisi
     else:
         q_int8, q_scale = _quantize_qk(q, 128)
         k_int8, k_scale = _quantize_qk(k, 64, center)
-    lut, counts = _mask_to_lut(mask)
-    output = torch.empty_like(q, memory_format=torch.contiguous_format)
-    threshold = torch.full((heads,), float(pvthreshd), dtype=torch.float32, device=q.device)
     if precision == "int8":
         if v.is_cuda:
             v_int8, v_scale = _quantize_v_triton(v)

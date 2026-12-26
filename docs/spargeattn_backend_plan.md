@@ -246,3 +246,62 @@
 - `int8_bf16` 在 5/10 s 与基线持平（10 s 略快），15 s DiT 慢约 1.1 s（+6%）；`int8` 明显更慢（DiT +60%~+89%），当前 explicit-mask 适配不建议默认使用 `int8`。
 - `int8` 慢的原因：当前显式 mask 适配使用上游低层 standalone int8 内核（非 `smooth_v` 融合路径），V 还需额外 Triton 量化打包；后续可在 `spargeattn` 侧补充 gfx936 的显式 LUT block-sparse 入口，复用其 fused stage1 prep / `smooth_v` 路径，或让新后端接入请求路径的 Combine 融合 pooling。
 - 15 s 下 `int8_bf16` 相对旧后端的约 1.1 s 差距仍需在优化后复测确认。
+
+
+## 9. 2026-12-26 性能优化与复测
+
+针对第 8 节 `int8_bf16` 15s 偏慢和 `int8` 大幅退化，定位并修复：
+
+- **单卡微基准（H=7，H3 mask，含选块/LUT 的 `attention_fn` 全路径）**
+  - 旧路径准备阶段在 15s 时约 5.67 ms/次（`get_block_map` 1.97 + `k.float().mean` 1.00 + Q/K 量化 1.07 + `_mask_to_lut` 1.76），旧 `Combine` 约 1.53 ms/次；
+  - 旧独立 `int8` 主 kernel 85 ms（15s），慢于 `int8_bf16` 56 ms，原因是 standalone 入口未走 SmoothV/U8 路径且 kernel 内部重复 repack K/V、多 kernel 编排。
+- **spargeattn（`csrc/qattn`）**：新增显式 LUT 融合入口
+  - `spas_sage2_int8_bf16_block_sparse_gfx936`、`spas_sage2_int8_block_sparse_gfx936`：复用上游 stage1 prep（smooth_k、Q/K/V 预打包、SmoothV/U8）与主注意力 kernel，跳过内部 `dispatch_sparge_select_lut` / `pack_key_value` / `repack_int8_kv`，直接消费 H3 的 delta LUT、counts 和 `pvthreshd=50`。
+- **TurboDiffusion 适配层**
+  - `turbodiffusion/h3/sparse/dtk_spargeattn.py`：检测到新入口时直接调用；`_mask_to_lut_fast` 用两个 Triton kernel（非原地，避免 aliasing 冒险）替换 torch `sort/where` 构造 LUT；阈值 tensor 按 (device, heads, value) 缓存。
+  - `turbodiffusion/h3/attention.py`：保持调用 `pooling.get_block_map`，保留请求路径的 `Select` 插桩与融合池化（`centered_pool`）。
+
+### 单卡结果（`attention_fn` 全路径，含选块/LUT）
+
+| L | `spargeattn_gfx936` int8_bf16 | `spargeattn_gfx936` int8 | 旧 `sparge_attn_int8_pv` |
+|---:|---:|---:|---:|
+| 38784 | 9.40 ms | 8.18 ms | 11.55 ms |
+| 110124 | 60.32 ms | 55.77 ms | 69.89 ms |
+
+### 数值（L=1024，H3 mask，相对 FP32 SDPA relL2）
+
+| precision | 优化前 | 优化后 |
+|---|---:|---:|
+| `int8_bf16` | 0.01329 | 0.01337 |
+| `int8` | 0.01814 | 0.02648 |
+
+`int8` 数值偏差变大（SmoothV/U8 + pvthreshd=50 路径），精度/画质需人工验收。
+
+### 8 卡 E2E（5/10/15s，1 warmup + 3 请求中位数）
+
+环境：`RESIDENT_EXPORT_MODE=stream H3_PORT_ENABLE=1 RESIDENT_ATTN_BACKEND=spargeattn_gfx936`（`int8` 另加 `H3_SPARGEATTN_PRECISION=int8`）。
+
+| 版本 / 精度 | 5 s wall / DiT | 10 s wall / DiT | 15 s wall / DiT |
+|---|---:|---:|---:|
+| humming-das 基线 | 5.765 / 3.685 s | 12.492 / 9.626 s | 21.973 / 18.167 s |
+| spargeattn `int8_bf16`（优化前） | 5.784 / 3.712 s | 12.376 / 9.531 s | 22.992 / 19.282 s |
+| spargeattn `int8`（优化前） | 7.958 / 5.889 s | 19.940 / 17.110 s | 38.104 / 34.397 s |
+| **spargeattn `int8_bf16`（优化后）** | **5.563 / 3.503 s** | **11.814 / 9.023 s** | **21.890 / 18.212 s** |
+| **spargeattn `int8`（优化后）** | **5.308 / 3.223 s** | **10.768 / 7.964 s** | **18.856 / 15.060 s** |
+
+结果目录：
+- `/workspace/test-output/spargeattn-opt-int8bf16-3r-1226`
+- `/workspace/test-output/spargeattn-opt-int8-3r-1226`
+
+单元测试：`H3_TEST_DTK_SPARGE=1 pytest tests/test_h3_attention.py tests/test_h3_runtime.py` → 36 passed, 3 skipped, 58 subtests passed。
+
+
+## 10. 当前工作区状态（2026-12-26 记录）
+
+- 分支/HEAD：
+  - `TurboDiffusion`：`feature/bw1000-gfx936-spargeattn` @ `f9102b6`；已提交改动之外，工作区有未提交文件：`turbodiffusion/h3/sparse/dtk_spargeattn.py`、`docs/spargeattn_backend_plan.md`。
+  - `spargeattn`：`develop` @ `4520870`；工作区未提交修改：`csrc/qattn/attn_cuda.h`、`pybind.cpp`、`qk_int8_sv_b16_cuda_gfx936.cu`、`qk_int8_sv_int8_cuda_gfx936.cu`。另有 aicc 构建生成的未跟踪文件（`dtk_arch_hip.h`、`*_hip_gfx936.hip`、`*_hip_gfx938.hip`、`varlen_gfx936_hip.cpp`），不属于源码改动、不要提交。
+- 已编译产物：容器 `lyl_turbodiffusion_verify_1224` 内 `/workspace/spargeattn/spas_sage_attn/_qattn*.so` 已包含两个新入口。
+- 原因结论：适配层原先调用的 standalone 入口不复用融合 prep，内部重复 repack K/V 并多 kernel 编排；`int8` 还无法进入上游 `smooth_v + value_is_u8` 快路径。新增入口复用上游 stage1 prep + 主 kernel，跳过内部选块/repack，直接消费 H3 显式 LUT/counts 与 `pvthreshd=50`。
+- 验证：`H3_TEST_DTK_SPARGE=1 pytest tests/test_h3_attention.py tests/test_h3_runtime.py` → 36 passed, 3 skipped, 58 subtests；8 卡 E2E 结果见第 9 节。
+- 未完成：改动尚未 commit；`int8` 精度偏差变大需人工画质验收；`int8_bf16` 15s 与旧 1216 int8 仍差 +1.65s（对自身 1216 bf16 已快 0.71s）。
