@@ -136,6 +136,33 @@ does not support them. A missing public dependency raises an actionable error,
 not a silent fallback. For a fully dense reference, explicitly set
 `dit.attn_backend: sdpa`; it has different performance.
 
+### BW1000 gfx936 DTK SpargeAttn backend
+
+`turbodiffusion/h3/sparse/dtk_spargeattn.py` adds the `spargeattn_gfx936`
+attention backend using the DTK `_qattn` extension built from the sibling
+`spargeattn` checkout (`/workspace/spargeattn`). Build it inside the DTK
+container before requesting the backend:
+
+```bash
+cd /workspace/spargeattn
+SPARGE_GFX_ARCHS=gfx936 python setup.py build_ext --inplace
+```
+
+Select it explicitly, for example with the resident SP8 request path:
+
+```bash
+RESIDENT_ATTN_BACKEND=spargeattn_gfx936 H3_PORT_ENABLE=1 \
+  torchrun --standalone --nproc_per_node=8 -m turbodiffusion.h3.request.run_sp8 ...
+```
+
+The backend keeps H3's pooled top-k plus prefix/suffix sink mask, quantizes
+Q/K to per-block INT8 (smooth K) with a Triton kernel, and runs the upstream
+gfx936 INT8-QK/BF16-PV block-sparse kernel. Set `SPARGEATTN_QATTN_SO` only when
+the extension lives outside the default checkout path. Short sequences
+(<128 tokens) still fall back to SDPA. The existing
+`sparge_attn_int8_fp16` backend and all humming-das optimizations remain
+unchanged.
+
 ### NCCL on RTX 5090
 
 Use the NCCL 2.28.9 supplied by the official PyTorch 2.11 cu128 installation

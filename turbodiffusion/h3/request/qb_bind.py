@@ -37,7 +37,7 @@ def _install_out(stack,dispatch,*,first5,first15,fuse_post,by_head,warps,model,t
         t=x.shape[0]
         linear=self.out_proj
         if not (self.sequence_parallel and self.head_dim==128 and self.num_heads==56
-                and self.attn_backend=='sparge_attn_int8_fp16' and offload_handle is None
+                and self.attn_backend in ('sparge_attn_int8_fp16', 'spargeattn_gfx936') and offload_handle is None
                 and isinstance(sequence_length,int) and 0<sequence_length<=8*t
                 and state.ulysses_degree==8 and state.group is not None and state.use_async_comm
                 and state.use_quant_comm and os.environ.get('H3_USE_NCCL_A2A','1')!='0'

@@ -66,14 +66,13 @@ class ResidentH3Pipeline:
 
         # The reference request-level path uses the mask-only FP16 PV backend
         # and patches explicit.prepare/forward_stationary_fp16 per request.
-        if self.request_fast:
+        requested_backend = os.environ.get("RESIDENT_ATTN_BACKEND")
+        if requested_backend:
+            self.dit_cfg["attn_backend"] = requested_backend
+        elif self.request_fast:
             self.dit_cfg["attn_backend"] = "sparge_attn_int8_fp16"
-        else:
-            requested_backend = os.environ.get("RESIDENT_ATTN_BACKEND")
-            if requested_backend:
-                self.dit_cfg["attn_backend"] = requested_backend
-            elif torch.version.hip is not None and torch.cuda.get_device_properties(device).gcnArchName.startswith("gfx936"):
-                self.dit_cfg["attn_backend"] = "sparge_attn_int8_fp16"
+        elif torch.version.hip is not None and torch.cuda.get_device_properties(device).gcnArchName.startswith("gfx936"):
+            self.dit_cfg["attn_backend"] = "sparge_attn_int8_fp16"
         sparse_dir = Path(__file__).resolve().parents[2] / "h3" / "sparse"
         request_dir = Path(__file__).resolve().parents[2] / "h3" / "request"
         reference_tail = request_dir / "libtail52.so"

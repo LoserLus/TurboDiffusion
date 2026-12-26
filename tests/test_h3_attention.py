@@ -171,6 +171,86 @@ class H3AttentionTest(unittest.TestCase):
                     ], dim=-2).to(x.dtype)
                     torch.testing.assert_close(mean_pool(x, block), expected)
 
+    def test_dtk_backend_dispatches_with_h3_mask(self):
+        q = torch.randn(1, 128, 2, 128)
+        internal = q.transpose(1, 2).contiguous()
+        mask = torch.zeros(1, 2, 1, 2, dtype=torch.int8)
+        pooling = types.ModuleType("turbodiffusion.h3.pooling")
+        pooling.get_block_map = Mock(return_value=(mask, None, None))
+        from turbodiffusion.h3.sparse import dtk_spargeattn
+
+        with patch.dict(sys.modules, {"turbodiffusion.h3.pooling": pooling}), \
+             patch.object(dtk_spargeattn, "supports", return_value=True), \
+             patch.object(dtk_spargeattn, "forward", return_value=internal) as forward:
+            out = attention_fn(q, q, q, backend="spargeattn_gfx936", scale=0.125)
+
+        torch.testing.assert_close(out, q)
+        forward.assert_called_once()
+        args, kw = forward.call_args
+        self.assertEqual(args[0].shape, (1, 2, 128, 128))
+        self.assertIs(args[3], mask)
+        self.assertEqual(kw["scale"], 0.125)
+
+    def test_dtk_backend_rejects_incompatible_inputs(self):
+        q = torch.randn(1, 128, 2, 128)
+        mask = torch.zeros(1, 2, 1, 2, dtype=torch.int8)
+        pooling = types.ModuleType("turbodiffusion.h3.pooling")
+        pooling.get_block_map = Mock(return_value=(mask, None, None))
+        from turbodiffusion.h3.sparse import dtk_spargeattn
+
+        with patch.dict(sys.modules, {"turbodiffusion.h3.pooling": pooling}), \
+             patch.object(dtk_spargeattn, "supports", return_value=False):
+            with self.assertRaisesRegex(ValueError, "spargeattn_gfx936 requires"):
+                attention_fn(q, q, q, backend="spargeattn_gfx936")
+
+    def test_dtk_mask_to_lut_roundtrip(self):
+        from turbodiffusion.h3.sparse.dtk_spargeattn import _mask_to_lut
+
+        mask = torch.zeros(1, 2, 3, 7, dtype=torch.int8)
+        mask[0, 0, 0, [0, 3, 6]] = 1
+        mask[0, 0, 1, [2]] = 1
+        mask[0, 1, 2, [1, 4]] = 1
+        lut, counts = _mask_to_lut(mask)
+        self.assertEqual(lut.dtype, torch.int32)
+        self.assertEqual(counts.tolist(), [[[3, 1, 0], [0, 0, 2]]])
+        for (b, h, qb), expected in (
+            ((0, 0, 0), [0, 3, 6]), ((0, 0, 1), [2]), ((0, 1, 2), [1, 4]),
+        ):
+            n = int(counts[b, h, qb])
+            decoded = torch.cumsum(lut[b, h, qb], 0)[:n].tolist()
+            self.assertEqual(decoded, expected)
+
+    @unittest.skipUnless(
+        torch.cuda.is_available() and os.environ.get("H3_TEST_DTK_SPARGE") == "1",
+        "Set H3_TEST_DTK_SPARGE=1 after building the DTK spargeattn extension",
+    )
+    def test_dtk_cuda_kernel_matches_its_block_mask(self):
+        from turbodiffusion.h3.pooling import get_block_map
+
+        torch.manual_seed(23)
+        for length, pre, post, topk in (
+            (192, 0, 0, 1.0), (384, 1, 1, 0.5), (512, 65, 0, 0.5),
+            (257, 1, 128, 0.5),
+        ):
+            with self.subTest(length=length):
+                q, k, v = (torch.randn(1, 2, length, 128, device="cuda", dtype=torch.bfloat16)
+                           for _ in range(3))
+                mask, _, _ = get_block_map(q, k, topk, BLKQ=128, BLKK=64)
+                _add_sink_blocks(mask, pre, post, 128, 64, query_length=length, key_length=length)
+                dense_mask = mask.bool().repeat_interleave(128, -2).repeat_interleave(64, -1)
+                expected = F.scaled_dot_product_attention(
+                    q, k, v, attn_mask=dense_mask[..., :length, :length]
+                )
+                actual = attention_fn(
+                    q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2),
+                    backend="spargeattn_gfx936", sparge_attn_topk=topk,
+                    sparge_attn_pre_sink_length=pre, sparge_attn_post_sink_length=post,
+                ).transpose(1, 2)
+                self.assertEqual(actual.dtype, q.dtype)
+                self.assertTrue(torch.isfinite(actual).all())
+                relative_l2 = (actual.float() - expected.float()).norm() / expected.float().norm()
+                self.assertLess(relative_l2.item(), 0.08)
+
     @unittest.skipUnless(
         torch.cuda.is_available() and os.environ.get("H3_TEST_PUBLIC_SPARGE") == "1",
         "Set H3_TEST_PUBLIC_SPARGE=1 after building the pinned public dependency",

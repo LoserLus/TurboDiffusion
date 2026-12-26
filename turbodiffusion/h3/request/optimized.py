@@ -46,7 +46,9 @@ def optimized_request(p, d, out):
                image_prefetch=True, plans={}, fused_pack='all32', pool_quant='both4',
                async_rgb=d != 5)
     mode = 'row' if d == 5 else 'both'
-    combine = Combine('both', 4, variant='full')
+    backend = getattr(p.dit.model, 'attn_backend', None) or p.dit_cfg.get('attn_backend')
+    dtk_spargeattn = backend == 'spargeattn_gfx936'
+    combine = None if dtk_spargeattn else Combine('both', 4, variant='full')
     lengths = set()
     calls = 0
 
@@ -72,9 +74,10 @@ def optimized_request(p, d, out):
         hnd, sel, tiles, enc = stack.enter_context(
             request_path(p, 'full', d, enable_fusion, cfg, out))
         hnd['fused'] = install_fused_pack(stack, enable_fusion, cfg['fused_pack'])
-        sel.combine = combine
-        stack.enter_context(patch.object(explicit, 'prepare', prepare))
-        stack.enter_context(patch.object(explicit, 'forward_stationary_fp16', kernel))
+        if not dtk_spargeattn:
+            sel.combine = combine
+            stack.enter_context(patch.object(explicit, 'prepare', prepare))
+            stack.enter_context(patch.object(explicit, 'forward_stationary_fp16', kernel))
         pixels = stack.enter_context(prefetch_image(p, p.params['image']))
         noise = stack.enter_context(prefetch_noise(p))
         result = p.request(p.params['image'], p.params['prompt'], out)
@@ -85,14 +88,24 @@ def optimized_request(p, d, out):
     ranks = result if isinstance(result, list) else [result]
     for i, (r, x) in enumerate(zip(ranks, checks)):
         m = x['mapping']
-        if not (r['rank'] == i and r['mixed_calls'] == x['calls'] == x['select']['calls'] == 200
-                and x['select']['combined']['calls'] == 200 and not x['select']['stable']
-                and len(x['tokens']) == 1 and x['input_prefetch'] and x['hnd']['fused']['calls'] == 400
-                and x['hnd']['pipe_calls'] == x['hnd']['post_calls'] == 200
-                and not m['fallback'] and m['windows'] == m['single_windows' if i == 0 else 'paired_windows'] == 7 * d // 5
-                and r['sparse_library'] == library):
+        if dtk_spargeattn:
+            dispatch_ok = (r['rank'] == i and x['select']['calls'] == 200
+                           and not x['select']['stable']
+                           and x['input_prefetch'] and x['hnd']['fused']['calls'] == 400
+                           and x['hnd']['pipe_calls'] == x['hnd']['post_calls'] == 200)
+        else:
+            dispatch_ok = (r['rank'] == i and r['mixed_calls'] == x['calls'] == x['select']['calls'] == 200
+                           and x['select']['combined']['calls'] == 200 and not x['select']['stable']
+                           and len(x['tokens']) == 1 and x['input_prefetch']
+                           and x['hnd']['fused']['calls'] == 400
+                           and x['hnd']['pipe_calls'] == x['hnd']['post_calls'] == 200
+                           and r['sparse_library'] == library)
+        if not (dispatch_ok
+                and not m['fallback'] and m['windows'] == m['single_windows' if i == 0 else 'paired_windows'] == 7 * d // 5):
             raise RuntimeError(f'Unexpected SP8 dispatch on rank {i}: {x}')
-        r['precision'] = 'INT8 QK + INT8 PV, BF16 output, channel W8A8 QKV/O, MLP and video VAE'
+        r['precision'] = ('INT8 QK + BF16 PV (gfx936 SpargeAttn), BF16 output, channel W8A8 QKV/O, MLP and video VAE'
+                          if dtk_spargeattn else
+                          'INT8 QK + INT8 PV, BF16 output, channel W8A8 QKV/O, MLP and video VAE')
         r['optimized'] = x
     if p.rank == 0 and (len(reports) != 1 or enc['ffmpeg_processes'] != expected_encoders or
                         bool(enc.get('async_rgb', {}).get('used')) != cfg['async_rgb']):

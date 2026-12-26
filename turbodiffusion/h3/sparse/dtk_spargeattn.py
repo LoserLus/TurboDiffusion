@@ -1,0 +1,188 @@
+"""BW1000 gfx936 SpargeAttn backend with the caller's explicit 128x64 block mask.
+
+Uses the DTK ``spas_sage_attn._qattn`` extension from the sibling
+``spargeattn`` checkout (INT8 Q/K, BF16 V) and reuses H3's own pooled top-k
+plus prefix/suffix sink mask so the sparse selection policy is unchanged.
+"""
+from __future__ import annotations
+
+import math
+import os
+from functools import lru_cache
+from pathlib import Path
+
+import torch
+import triton
+import triton.language as tl
+
+
+@triton.jit
+def _quantize_tile_kernel(
+    X, Out, Scale, Center, L,
+    D: tl.constexpr, BLOCK: tl.constexpr, HAS_CENTER: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    nb = tl.cdiv(L, BLOCK)
+    bh = pid // nb
+    block = pid % nb
+    row0 = block * BLOCK
+    rows = tl.arange(0, 16)
+    cols = tl.arange(0, D)
+    center = tl.load(Center + bh * D + cols).to(tl.float32) if HAS_CENTER else 0.0
+    peak = 0.0
+    for offset in tl.static_range(0, BLOCK, 16):
+        r = row0 + offset + rows
+        values = tl.load(
+            X + bh * L * D + r[:, None] * D + cols[None, :],
+            mask=r[:, None] < L, other=0.0,
+        ).to(tl.float32)
+        if HAS_CENTER:
+            values = values - center[None, :]
+        peak = tl.maximum(peak, tl.max(tl.max(tl.abs(values), axis=1), axis=0))
+    scale = peak * (1.0 / 127.0) + 1e-7
+    tl.store(Scale + pid, scale)
+    inverse = 1.0 / scale
+    for offset in tl.static_range(0, BLOCK, 16):
+        r = row0 + offset + rows
+        mask = r[:, None] < L
+        values = tl.load(
+            X + bh * L * D + r[:, None] * D + cols[None, :],
+            mask=mask, other=0.0,
+        ).to(tl.float32)
+        if HAS_CENTER:
+            values = values - center[None, :]
+        scaled = values * inverse
+        quantized = tl.where(
+            scaled >= 0, tl.floor(scaled + 0.5), -tl.floor(-scaled + 0.5),
+        )
+        quantized = tl.maximum(-127.0, tl.minimum(127.0, quantized)).to(tl.int8)
+        tl.store(Out + bh * L * D + r[:, None] * D + cols[None, :], quantized, mask=mask)
+
+
+def _quantize_qk_triton(x: torch.Tensor, block: int, center: torch.Tensor | None = None):
+    batch, heads, length, dim = x.shape
+    blocks = (length + block - 1) // block
+    x = x.contiguous()
+    out = torch.empty(x.shape, dtype=torch.int8, device=x.device)
+    scale = torch.empty((batch, heads, blocks), dtype=torch.float32, device=x.device)
+    center_arg = center.contiguous() if center is not None else scale
+    _quantize_tile_kernel[(batch * heads * blocks,)](
+        x, out, scale, center_arg, length,
+        D=dim, BLOCK=block, HAS_CENTER=center is not None,
+        num_warps=4,
+    )
+    return out, scale
+
+
+def _qattn_candidates() -> list[Path]:
+    candidates = []
+    override = os.environ.get("SPARGEATTN_QATTN_SO")
+    if override:
+        candidates.append(Path(override))
+    roots = [Path("/workspace/spargeattn"), Path(__file__).resolve().parents[4] / "spargeattn"]
+    for root in roots:
+        package = root / "spas_sage_attn"
+        candidates.extend(sorted(package.glob("_qattn*.so")))
+    return candidates
+
+
+@lru_cache(maxsize=1)
+def _qattn():
+    for path in _qattn_candidates():
+        if path.is_file():
+            import importlib.util
+
+            spec = importlib.util.spec_from_file_location("_qattn", path)
+            if spec is None or spec.loader is None:
+                continue
+            module = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(module)
+            return module
+    searched = ", ".join(str(p) for p in _qattn_candidates()) or "(none)"
+    raise ImportError(
+        "Build the DTK spargeattn extension first (SPARGE_GFX_ARCHS=gfx936 "
+        "python setup.py build_ext --inplace) or set SPARGEATTN_QATTN_SO; "
+        f"searched: {searched}"
+    )
+
+
+def supports(q, k, v, scale):
+    return (
+        torch.version.hip is not None
+        and q.is_cuda
+        and q.dtype == k.dtype == v.dtype == torch.bfloat16
+        and q.ndim == 4
+        and q.shape == k.shape == v.shape
+        and q.shape[-1] == 128
+        and q.stride(-1) == k.stride(-1) == v.stride(-1) == 1
+        and (scale is None or math.isfinite(float(scale)))
+        and torch.cuda.get_device_properties(q.device).gcnArchName.startswith("gfx936")
+    )
+
+
+def _quantize_qk(x: torch.Tensor, block: int, center: torch.Tensor | None = None):
+    """Symmetric per-block INT8 quantization matching the DTK kernel scale layout."""
+    batch, heads, length, dim = x.shape
+    blocks = (length + block - 1) // block
+    padded = blocks * block
+    values = x.float()
+    if center is not None:
+        values = values - center
+    if padded != length:
+        values = torch.nn.functional.pad(values, (0, 0, 0, padded - length))
+    tiles = values.view(batch, heads, blocks, block, dim)
+    scale = tiles.abs().amax(dim=(3, 4)) * (1.0 / 127.0) + 1e-7
+    quantized = torch.round(tiles / scale[..., None, None]).clamp_(-127, 127).to(torch.int8)
+    quantized = quantized.view(batch, heads, padded, dim)[:, :, :length].contiguous()
+    return quantized, scale.contiguous()
+
+
+def _mask_to_lut(mask: torch.Tensor):
+    """Pack an explicit block mask into the DTK delta-encoded LUT and counts."""
+    if mask.ndim != 4:
+        raise ValueError("mask must have shape [B,H,ceil(Nq/128),ceil(Nk/64)]")
+    selected = mask.to(torch.bool).contiguous()
+    batch, heads, query_blocks, kv_blocks = selected.shape
+    block_ids = torch.arange(kv_blocks, device=mask.device, dtype=torch.int32)
+    sentinel = torch.full((1, 1, 1, kv_blocks), kv_blocks, device=mask.device, dtype=torch.int32)
+    packed = torch.where(selected, block_ids.view(1, 1, 1, kv_blocks), sentinel)
+    ordered = packed.sort(dim=-1).values
+    previous = torch.cat([torch.zeros_like(ordered[..., :1]), ordered[..., :-1]], dim=-1)
+    deltas = (ordered - previous).to(torch.int32)
+    counts = selected.sum(dim=-1, dtype=torch.int32)
+    positions = torch.arange(kv_blocks, device=mask.device, dtype=torch.int32).view(1, 1, 1, kv_blocks)
+    deltas = torch.where(positions < counts.unsqueeze(-1), deltas, torch.zeros_like(deltas))
+    return deltas.contiguous(), counts.contiguous()
+
+
+@torch.compiler.disable
+def forward(q, k, v, mask, *, scale=None, pvthreshd=50.0, smooth_k=True):
+    """Apply the explicit H3 block mask on HND BF16 tensors; return HND output."""
+    if not supports(q, k, v, scale):
+        raise ValueError("spargeattn_gfx936 requires gfx936 BF16 HND tensors with head_dim 128")
+    batch, heads, length, dim = q.shape
+    kv_heads = k.shape[1]
+    key_length = k.shape[-2]
+    query_blocks = (length + 127) // 128
+    kv_blocks = (key_length + 63) // 64
+    if mask.shape != (batch, heads, query_blocks, kv_blocks) or mask.device != q.device:
+        raise ValueError(
+            f"mask must be on {q.device} with shape {(batch, heads, query_blocks, kv_blocks)}"
+        )
+    scale = float(dim ** -0.5 if scale is None else scale)
+
+    center = k.float().mean(dim=-2, keepdim=True) if smooth_k else None
+    if q.is_cuda:
+        q_int8, q_scale = _quantize_qk_triton(q, 128)
+        k_int8, k_scale = _quantize_qk_triton(k, 64, center)
+    else:
+        q_int8, q_scale = _quantize_qk(q, 128)
+        k_int8, k_scale = _quantize_qk(k, 64, center)
+    lut, counts = _mask_to_lut(mask)
+    output = torch.empty_like(q, memory_format=torch.contiguous_format)
+    threshold = torch.full((heads,), float(pvthreshd), dtype=torch.float32, device=q.device)
+    _qattn().qk_int8_sv_b16_accum_f32_block_sparse_attn_inst_buf_fuse_v_scale_with_pv_threshold(
+        q_int8, k_int8, v.contiguous(), output, lut, counts, threshold,
+        q_scale, k_scale, False, scale,
+    )
+    return output

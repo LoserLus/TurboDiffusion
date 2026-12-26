@@ -59,7 +59,7 @@ def attention_fn(
                 "Install public thu-ml/SpargeAttn (spas_sage_attn); see docs/h3_i2va.md"
             ) from exc
     q, k, v = (x.transpose(1, 2).contiguous() for x in (q, k, v))
-    if backend in ("sparge_attn", "sparge_attn_int8_fp16", "sparge_attn_int8_pv", "bw_sparse_hip"):
+    if backend in ("sparge_attn", "sparge_attn_int8_fp16", "sparge_attn_int8_pv", "spargeattn_gfx936", "bw_sparse_hip"):
         topk = float(sparge_attn_topk)
         pre, post = int(sparge_attn_pre_sink_length), int(sparge_attn_post_sink_length)
         if not 0 < topk <= 1:
@@ -83,7 +83,12 @@ def attention_fn(
                 mask, pre, post, block_q, block_k,
                 query_length=q.shape[-2], key_length=k.shape[-2],
             )
-            if backend == "bw_sparse_hip":
+            if backend == "spargeattn_gfx936":
+                from turbodiffusion.h3.sparse import dtk_spargeattn
+                if not dtk_spargeattn.supports(q, k, v, scale):
+                    raise ValueError("spargeattn_gfx936 requires gfx936 BF16 HND tensors with head_dim 128")
+                out = dtk_spargeattn.forward(q, k, v, mask, scale=scale)
+            elif backend == "bw_sparse_hip":
                 if sm90 or q.shape[-1] != 128 or q.shape[0] != 1:
                     raise ValueError("bw_sparse_hip requires gfx936-style [1,H,N,128] input")
                 expected_scale = 1.0 / math.sqrt(128.0)
