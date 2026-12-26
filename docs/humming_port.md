@@ -85,9 +85,49 @@ Measured medians (5/10/15 s, 3 formal requests after one warmup each,
 | 10 s | 12.492 s | 9.626 s | 13.769 s | 12.306 s |
 | 15 s | 21.973 s | 18.167 s | 23.886 s | 21.693 s |
 
-Dispatch coverage on every rank: 200 attention calls, 200 selections, 400
-packets, 200 gate calls, 504*(duration/5) VAE residuals, 394 checked projection
-keys in warm-up (when `H3_PORT_VERIFY=1`), no fallback.
+### Comparison against the reference port package
+
+Reference values are the "enabled whole package" medians from
+`TurboH3-BW1000-SP8-Port/perf/VALIDATION.md` (3 formal requests after one
+warmup per duration).
+
+| Duration | Metric | This branch | Reference enabled | Delta | Reference disabled |
+|---:|---|---:|---:|---:|---:|
+| 5 s | DiT | 3.685 s | 3.6698 s | +0.015 s (+0.4%) | 4.1261 s |
+| 5 s | E2E wall | 5.765 s | 5.5018 s | +0.263 s (+4.8%) | 6.1027 s |
+| 10 s | DiT | 9.626 s | 9.5690 s | +0.057 s (+0.6%) | 10.5099 s |
+| 10 s | E2E wall | 12.492 s | 12.3060 s | +0.186 s (+1.5%) | 13.6200 s |
+| 15 s | DiT | 18.167 s | 18.1718 s | -0.005 s (-0.03%) | 19.5543 s |
+| 15 s | E2E wall | 21.973 s | 21.6935 s | +0.280 s (+1.3%) | 23.6783 s |
+
+Stage breakdown (medians):
+
+| Duration | Stage | This branch | Reference enabled |
+|---:|---|---:|---:|
+| 5 s | video decode | 0.932 s | 0.899 s |
+| 5 s | encode tail | 0.828 s | 0.619 s |
+| 10 s | video decode | 1.839 s | 1.892 s |
+| 10 s | encode tail | 0.704 s | 0.525 s |
+| 15 s | video decode | 2.756 s | 2.675 s |
+| 15 s | encode tail | 0.711 s | 0.519 s |
+
+DiT is aligned with the enabled reference package. The remaining E2E gap is
+mostly the encode tail (~0.19-0.21 s), plus small video-decode differences
+(5 s +0.033 s, 10 s -0.053 s, 15 s +0.081 s). `optimized.py` asserts
+`ffmpeg_processes == 3` for 10/15 s, so the early-encode path is active; the
+residual difference is likely FFmpeg/CPU environment or export bookkeeping and
+needs profiling before changing code.
+
+Strict verification command and result (5 s):
+
+```bash
+H3_PORT_ENABLE=1 H3_PORT_VERIFY=1 ... run_sp8 ... --durations 5 --repeats 1
+```
+
+Per-rank warm-up checks passed with zero mismatches: 394 projection keys,
+200 gate calls, 600 input-fusion calls, 400 packets, 504 VAE residuals; SwiGLU
+dispatch count verified (bitwise check off by default; see
+`H3_PORT_VERIFY_SILU`).
 
 ## Open issues
 
