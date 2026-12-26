@@ -44,6 +44,11 @@ def bench(args, device):
             raise ValueError('Expected tile 320, Top-K 0.5 and 4 updates')
         torch.cuda.synchronize(device)
         torch.cuda.empty_cache()
+        port = None
+        if os.environ.get("H3_PORT_ENABLE", "1") != "0":
+            import turbodiffusion.h3.port_bw1000  # noqa: F401  register reference module aliases
+            from bw1000_port import Session
+            port = Session(pipeline, stack)
         result = {
             "cards": world, "topk": 0.5, "kernels": LIB, "seed": sample["seed"],
             "warmup_per_duration": 1, "repeats": args.repeats,
@@ -60,7 +65,9 @@ def bench(args, device):
             tag = "warmup" if round_idx == 0 else f"request-{round_idx}"
             label = f"{label_for(duration)}-{tag}"
             frames = aligned_frame_count(duration)
-            info = optimized_request(pipeline, duration, args.out / label)
+            info = (port.invoke(optimized_request, duration, args.out / label, warm=round_idx == 0)
+                    if port is not None else
+                    optimized_request(pipeline, duration, args.out / label))
             if rank == 0:
                 submitted = info[0]["export_details_seconds"]["submitted_frames"]
                 if submitted != frames:

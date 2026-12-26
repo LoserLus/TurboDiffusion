@@ -59,8 +59,12 @@ def optimized_request(p, d, out):
         calls += 1
         return pv_int8.run_int8(q, k, v, packed, flags, library=library)
 
+    bw = __import__('sys').modules.get('bw1000_port')
+    port_writer = bw.writer if (bw is not None and bw.active()) else None
+    expected_encoders = bw.encoder_count(d) if port_writer is not None else 1
     with ExitStack() as stack:
-        reports = stack.enter_context(stream_output(p, mode='pipe'))
+        reports = stack.enter_context(port_writer(p, d, stream_output) if port_writer is not None
+                                      else stream_output(p, mode='pipe'))
         cfg = configure(stack, p.dit.model, mode, cfg)
         if mode == 'row':
             qb_mod.install(stack, p.dit.model, 128, None)
@@ -90,7 +94,7 @@ def optimized_request(p, d, out):
             raise RuntimeError(f'Unexpected SP8 dispatch on rank {i}: {x}')
         r['precision'] = 'INT8 QK + INT8 PV, BF16 output, channel W8A8 QKV/O, MLP and video VAE'
         r['optimized'] = x
-    if p.rank == 0 and (len(reports) != 1 or enc['ffmpeg_processes'] != 1 or
+    if p.rank == 0 and (len(reports) != 1 or enc['ffmpeg_processes'] != expected_encoders or
                         bool(enc.get('async_rgb', {}).get('used')) != cfg['async_rgb']):
         raise RuntimeError('Unexpected streaming encoder path')
     return ranks
