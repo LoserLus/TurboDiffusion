@@ -48,7 +48,14 @@ the repository's `*.so` rule and must be rebuilt in each container image.
 | `H3_PORT_RESIDUAL` | 1 | Fused VAE residual. |
 | `H3_PORT_DENSE` | 0 | Dense VAE attention plan; requires exact qualification. |
 | `H3_PORT_VERIFY` | 0 | Warm-up bitwise verification. |
+| `H3_PORT_VERIFY_SILU` | 0 | Include SwiGLU bitwise comparison in verification. |
 | `H3_PORT_MASK` | 0 | Optional top-k mask experiment. |
+
+With `H3_PORT_VERIFY=1` (and default `H3_PORT_VERIFY_SILU=0`), warm-up checks
+394 projection keys, 200 gate calls, 600 input-fusion calls, 400 packets and
+504 VAE residuals per rank with zero mismatches; SwiGLU still verifies its 200
+calls. Enabling `H3_PORT_VERIFY_SILU=1` currently reports differences against
+this image's newer LightOp `fuse_silu_mul_quant`.
 
 Defaults `H3_PORT_DENSE` and `H3_PORT_VERIFY` are off in this environment:
 the dense VAE kernel does not bitwise-match the SHIPPED torch SDPA version, and

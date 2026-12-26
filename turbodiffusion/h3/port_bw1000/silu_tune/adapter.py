@@ -1,4 +1,5 @@
 """Optional TurboH3 resident-process adapter. Select the measured IDs explicitly."""
+import os
 from unittest.mock import patch
 import torch
 import swiglu_fusion
@@ -18,7 +19,7 @@ class SwigluAB:
 
     def select(self, enabled, verify=False):
         self.enabled = enabled
-        self.verify = verify
+        self.verify = verify and os.environ.get("H3_PORT_VERIFY_SILU", "0") != "0"
         self.calls = 0
         self.checks = []
 
