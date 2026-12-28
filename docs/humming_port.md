@@ -64,6 +64,8 @@ the fused SwiGLU kernel differs by low-order rounding from the shipped LightOp
 
 ## E2E
 
+For a fresh checkout use the [SP8 setup scripts](bw1000_sp8.md). The command below records the original environment.
+
 ```bash
 docker exec lyl_turbodiffusion_verify_1224 bash -lc '
   cd /workspace/TurboDiffusion

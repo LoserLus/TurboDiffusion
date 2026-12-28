@@ -1,0 +1,64 @@
+model_root: checkpoints/MiniMax-H3/FL2VA
+text_encoder:
+  model_path: /workspace/models/MiniMax-H3/FL2VA/text_encoder
+  engine: tp
+  tp_size: 4
+  layer_idx: 50
+  max_length: 4096
+  text_dim: 5120
+  apply_chat_template: false
+dit:
+  model_path: /workspace/models/TurboH3-FL2VA-I2VA/transformer
+  turbo_int8_path: /workspace/models/TurboH3-FL2VA-I2VA/w8a8/model_w8a8.safetensors
+  adaln_bake_path: /workspace/models/TurboH3-FL2VA-I2VA/adaln/adaln_i2va_s5_v12_a3.safetensors
+  ulysses_degree: 8
+  use_quant_comm: true
+  use_async_comm: true
+  attn_backend: sparge_attn_int8_pv
+  channel_qo_path: /workspace/reference-weights/qo_channel.safetensors
+  channel_mlp_path: /workspace/reference-weights/mlp_channel_int8.safetensors
+  channel_mlp_backend: lightop
+  use_packed_comm: true
+  use_fused_rope: true
+  use_fused_swiglu: true
+  use_fused_adaln: true
+  sparge_attn_topk: 0.5
+  sparge_attn_pre_sink_length: auto
+  sparge_attn_post_sink_length: 0
+  use_offload: false
+  offload_interlace: 0
+  bake_adaln: true
+  steps: 5
+  video_shift: 12.0
+  audio_shift: 3.0
+  dbcache:
+    enabled: false
+    probe_only: false
+    Fn_compute_blocks: 8
+    Bn_compute_blocks: 4
+    max_warmup_steps: 1
+    max_continuous_cached_steps: 1
+    residual_diff_threshold: 0.20
+    enable_taylorseer: false
+vae:
+  video_vae_path: /workspace/models/MiniMax-H3/FL2VA/video_vae
+  audio_vae_path: /workspace/models/MiniMax-H3/FL2VA/audio_vae
+  trust_model_code: true
+  video_decoder_precision: channel
+  video_channel_ops: [rms, silu]
+  video_fused_rope: true
+  parallel_tiling: true
+  sp_size: 8
+  tile_size: 320
+  tile_overlap_min: 64
+  export_mode: stream
+sample:
+  image: assets/bw1000/testframe.png
+  task: i2va
+  short_edge: 768
+  resolution: 768p
+  aspect_ratio: '7:4'
+  encode_aspect_ratio: '7:4'
+  prompt: A red ceramic kettle on a wooden kitchen table. The camera slowly pushes in as a soft curl of steam rises from the spout. Warm morning window light and shallow depth of field. A quiet room tone and a soft kettle hiss, no music and no speech.
+  duration_seconds: 5.0
+  seed: 0
