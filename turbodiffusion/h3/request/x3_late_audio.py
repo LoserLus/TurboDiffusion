@@ -11,6 +11,7 @@ audio_decode_seconds in the diagnostics for the full worker time.
 """
 from concurrent.futures import Future
 from contextlib import ExitStack, contextmanager
+import os
 from pathlib import Path
 from queue import Full
 from tempfile import TemporaryDirectory, TemporaryFile
@@ -30,7 +31,15 @@ def _launch(p, fn, stats):
     cuda = p.device.type == 'cuda'
     inference = torch.is_inference_mode_enabled()
     if cuda:
-        lane = torch.cuda.Stream(device=p.device)
+        # The resident worker runs requests serially and joins the previous
+        # audio thread before returning. Keep the input fence per request.
+        reuse = (os.getenv("H3_SP8_REUSE_AUDIO_STREAM", "0") == "1"
+                 and float(p.params["duration_seconds"]) == 5.0)
+        lane = getattr(p, "_sp8_audio_lane_5s", None) if reuse else None
+        if lane is None or lane.device != p.device:
+            lane = torch.cuda.Stream(device=p.device)
+            if reuse:
+                p._sp8_audio_lane_5s = lane
         lane.wait_stream(torch.cuda.current_stream(p.device))
 
     def worker():

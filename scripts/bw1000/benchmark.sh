@@ -14,6 +14,7 @@ echo "Output: $run/requests/results.json"
 cp configs/bw1000/full_stack.yaml "$run/config.yaml"
 {
   printf 'H3_PORT_ENABLE=%s RESIDENT_EXPORT_MODE=%s\n' "$H3_PORT_ENABLE" "$RESIDENT_EXPORT_MODE"
+  printf 'H3_SP8_DTK_NATIVE=%s H3_SP8_REUSE_AUDIO_STREAM=%s\n' "${H3_SP8_DTK_NATIVE:-0}" "${H3_SP8_REUSE_AUDIO_STREAM:-0}"
   printf 'torchrun --standalone --nproc_per_node=8 -m turbodiffusion.h3.request.run_sp8 '
   printf '%q ' "$run/config.yaml" "$run/requests" "$@"
   echo
