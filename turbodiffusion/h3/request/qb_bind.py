@@ -26,7 +26,7 @@ def _channel_pre(attn,x,cos,sin,use_rope,valid,group,dispatch,*,splits):
                     lambda:pipe.pipeline(attn,x,cos,sin,valid,group,first))
 
 
-def _install_out(stack,dispatch,*,first5,first15,fuse_post,by_head,warps,model,token_wire):
+def _install_out(stack,dispatch,*,first5,first15,fuse_post,by_head,warps,model,token_wire,native_attention=None):
     if token_wire:by_head=False
     if not fuse_post:raise ValueError('Channel O requires the fused output path')
     stats={'calls':0,'pipe_calls':0,'post_calls':0}
@@ -48,10 +48,13 @@ def _install_out(stack,dispatch,*,first5,first15,fuse_post,by_head,warps,model,t
         q,k,v=pipe._pre(self,x,cos,sin,use_rope,sequence_length,state.group,dispatch,splits=splits)
         stats['calls']+=1
         stats['pipe_calls']+=1
-        out=dm.attention_fn(q.unsqueeze(0),k.unsqueeze(0),v.unsqueeze(0),backend=self.attn_backend,
-                            sparge_attn_topk=self.sparge_attn_topk,
-                            sparge_attn_pre_sink_length=self.sparge_attn_pre_sink_length,
-                            sparge_attn_post_sink_length=self.sparge_attn_post_sink_length).squeeze(0)
+        if native_attention is not None:
+            out = native_attention(q, k, v, self.sparge_attn_topk)
+        else:
+            out=dm.attention_fn(q.unsqueeze(0),k.unsqueeze(0),v.unsqueeze(0),backend=self.attn_backend,
+                                sparge_attn_topk=self.sparge_attn_topk,
+                                sparge_attn_pre_sink_length=self.sparge_attn_pre_sink_length,
+                                sparge_attn_post_sink_length=self.sparge_attn_post_sink_length).squeeze(0)
         codes,scales=dispatch('post_block_quant',lambda:oc_post.control(out,t,state.group),
                               lambda:oc_post.exchange(out,t,state.group,by_head,warps))
         stats['post_calls']+=1
@@ -80,7 +83,9 @@ def configure(stack,model,mode,cfg):
     settings=dict(cfg)
     if mode in ('out','both','tuned','row'):
         settings['share_o']=False
-        stack.enter_context(patch.object(x3_ops,'install_hnd_pipe',partial(_install_out,model=model,token_wire=(mode=="row"))))
+        install = partial(_install_out, model=model, token_wire=(mode == "row"),
+                          native_attention=settings.pop('native_attention', None))
+        stack.enter_context(patch.object(x3_ops, 'install_hnd_pipe', install))
     if mode in ('qkv','both','tuned','row'):
         settings['plans']={}
         stack.enter_context(patch.object(pipe,'_pre',_channel_pre))

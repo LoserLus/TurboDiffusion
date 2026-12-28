@@ -14,6 +14,7 @@ import yaml
 
 from turbodiffusion.h3.dit.pack import aligned_frame_count
 from turbodiffusion.inference.h3_i2va_resident import ResidentH3Pipeline
+from . import dtk_native
 from .optimized import optimized_request, ROOT, LIB
 
 
@@ -35,6 +36,13 @@ def bench(args, device):
     if rank == 0:
         args.out.mkdir()
     dist.barrier(device_ids=[device.index])
+    kernels = LIB
+    if dtk_native.enabled():
+        _, library = dtk_native.load()
+        kernels = dict.fromkeys(args.durations, dtk_native.ENTRY)
+        if rank == 0:
+            print(f"[dtk] {dtk_native.ENTRY} from {library}, INT8 QK/PV, "
+                  "internal Top-K without H3 sink protection", flush=True)
     started = time.perf_counter()
     with ExitStack() as stack:
         pipeline = ResidentH3Pipeline(cfg, device, stack)
@@ -50,7 +58,7 @@ def bench(args, device):
             from bw1000_port import Session
             port = Session(pipeline, stack)
         result = {
-            "cards": world, "topk": 0.5, "kernels": LIB, "seed": sample["seed"],
+            "cards": world, "topk": 0.5, "kernels": kernels, "seed": sample["seed"],
             "warmup_per_duration": 1, "repeats": args.repeats,
             "durations": args.durations, "setup_seconds": time.perf_counter() - started,
             "resolution": [pipeline.width, pipeline.height], "video_vae_tile": 320,

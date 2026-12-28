@@ -34,5 +34,8 @@ libs = {
 for folder, names in libs.items():
     for name in names:
         CDLL(str((Path('turbodiffusion/h3') / folder / name).resolve()))
+if run_sp8.dtk_native.enabled():
+    _, so = run_sp8.dtk_native.load()
+    print(f'DTK native Top-K: {so}')
 print('BW1000 SP8 preflight OK')
 PY
